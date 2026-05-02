@@ -1,0 +1,584 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Cliente Barros tem vantagem</title>
+<meta name="description" content="Cadastre e libere seu prêmio na Pizzaria Barros.">
+<meta property="og:title" content="🍕 Cliente Barros tem vantagem">
+<meta property="og:description" content="Cadastre e libere seu prêmio.">
+<meta property="og:image" content="https://mellow-tarsier-298caf.netlify.app/preview.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="theme-color" content="#140905">
+
+<!-- Firebase para vouchers -->
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-app.js";
+import { getFirestore, collection, addDoc, query, where, getDocs, serverTimestamp, onSnapshot, orderBy, limit }
+  from "https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js";
+
+const firebaseConfig = {
+  apiKey: "AIzaSyBY1brZURLyODjXORwVeQSltf3Ok5ykK-s",
+  authDomain: "barros-intel.firebaseapp.com",
+  projectId: "barros-intel",
+  storageBucket: "barros-intel.firebasestorage.app",
+  messagingSenderId: "669728431238",
+  appId: "1:669728431238:web:02d293759d85688e220507"
+};
+
+const app = initializeApp(firebaseConfig);
+const db  = getFirestore(app);
+
+// ================================================================
+// PIZZARIA — telefones reais das unidades
+// ================================================================
+const PIZZARIA = {
+  nome: "Pizzaria Barros",
+  unidades: [
+    { id: "caruaru", nome: "Av. Caruaru", whatsapp: "5581971004885", whatsappFmt: "+55 81 97100-4885" },
+    { id: "brasil",  nome: "Av. Brasil",  whatsapp: "5581997914845", whatsappFmt: "+55 81 99791-4845" },
+  ],
+};
+
+// Estado do voucher recém-gerado (para usar na hora do contato)
+let VOUCHER_ATUAL = null;
+
+// ================================================================
+// CATÁLOGO DE OFERTAS POR CATEGORIA
+// ================================================================
+const CATALOGO = {
+  hoje: {
+    titulo: "🍕 Oferta especial de hoje",
+    cor: "#E8C23A",
+    ofertas: [
+      { id: "hoje-1", nome: "Pizza grande Barros + refri 2L",        desc: "Combo do dia para retirar ou consumir na loja.", tipo: "loja" },
+      { id: "hoje-2", nome: "Calabresa especial com 20% OFF",        desc: "Apenas para hoje, em qualquer formato.",          tipo: "loja" },
+      { id: "hoje-3", nome: "Borda recheada grátis na pizza grande", desc: "Pedindo no balcão ou retirada.",                  tipo: "retirada" },
+    ],
+  },
+  familia: {
+    titulo: "👨‍👩‍👧 Benefício família",
+    cor: "#3DBA6E",
+    ofertas: [
+      { id: "fam-1", nome: "Combo família 4 pessoas",          desc: "Pizza grande + 4 sucos + sobremesa para dividir.",  tipo: "loja" },
+      { id: "fam-2", nome: "Sobremesa cortesia para crianças", desc: "Crianças até 10 anos ganham sobremesa.",            tipo: "loja" },
+      { id: "fam-3", nome: "Segunda pizza com 50% OFF",        desc: "Na compra de 1 grande, a segunda sai pela metade.", tipo: "delivery" },
+    ],
+  },
+  regiao: {
+    titulo: "📍 Vantagem da sua região",
+    cor: "#C8860A",
+    ofertas: [
+      { id: "reg-1", nome: "50% OFF na taxa de entrega",   desc: "Para bairros em campanha ativa.",          tipo: "delivery" },
+      { id: "reg-2", nome: "Entrega grátis acima de R$80", desc: "Apenas para bairros próximos da unidade.", tipo: "delivery" },
+      { id: "reg-3", nome: "Brinde surpresa no pedido",    desc: "Para clientes da região cadastrada.",      tipo: "delivery" },
+    ],
+  },
+  relampago: {
+    titulo: "🔥 Promoção relâmpago",
+    cor: "#E84040",
+    ofertas: [
+      { id: "rel-1", nome: "Pizza média por R$29,90",  desc: "Tempo limitado. Sujeito a estoque do dia.",        tipo: "retirada" },
+      { id: "rel-2", nome: "2 pizzas pelo preço de 1", desc: "Apenas hoje, das 18h às 20h.",                    tipo: "loja" },
+      { id: "rel-3", nome: "Refri 2L grátis no combo", desc: "Levando qualquer pizza grande no horário válido.", tipo: "delivery" },
+    ],
+  },
+};
+
+// ================================================================
+// REGRAS DE VALIDADE (segunda, terça e quarta)
+// 0=domingo, 1=segunda, 2=terça, 3=quarta, 4=quinta, 5=sexta, 6=sábado
+// ================================================================
+const DIAS_VALIDOS = [1, 2, 3];
+
+function diasValidosTexto() {
+  return "Válido apenas segunda, terça e quarta.";
+}
+
+function gerarCodigoVoucher() {
+  const ts  = Date.now().toString(36).toUpperCase();
+  const rnd = Math.random().toString(36).slice(2, 6).toUpperCase();
+  return `BV-${ts}-${rnd}`;
+}
+
+function calcularExpiracao(dataAtivacao) {
+  const exp = new Date(dataAtivacao);
+  exp.setDate(exp.getDate() + 3); // 3 dias após ativação
+  exp.setHours(23, 59, 59, 999);
+  return exp;
+}
+
+// ================================================================
+// ESTADO LOCAL
+// ================================================================
+const STATE = {
+  categoriaSel: null,
+  ofertaSel: null,
+  cliente: null,
+  campanhasAtivas: [],
+};
+
+// ================================================================
+// IDENTIFICAR CLIENTE (a partir do localStorage)
+// ================================================================
+function tentarRecuperarCliente() {
+  try {
+    const raw = localStorage.getItem("barros_cliente");
+    if (raw) STATE.cliente = JSON.parse(raw);
+  } catch (e) {}
+}
+
+function salvarClienteLocal(nome, whatsapp) {
+  STATE.cliente = { nome, whatsapp };
+  try { localStorage.setItem("barros_cliente", JSON.stringify(STATE.cliente)); } catch (e) {}
+}
+
+// ================================================================
+// CAMPANHAS ATIVAS (vindas do Firebase)
+// ================================================================
+function escutarCampanhas() {
+  try {
+    onSnapshot(
+      query(collection(db, "campanhas_horario"), orderBy("nome")),
+      (snap) => {
+        const todas = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+        STATE.campanhasAtivas = filtrarAtivasAgora(todas);
+        renderBanner();
+      },
+      (err) => { console.warn("[BARROS] campanhas:", err); }
+    );
+  } catch (e) { console.warn("[BARROS] campanhas listener:", e); }
+}
+
+function filtrarAtivasAgora(campanhas) {
+  const agora = new Date();
+  const dia   = agora.getDay();
+  const minutos = agora.getHours() * 60 + agora.getMinutes();
+
+  return campanhas.filter(c => {
+    if (!c.ativo) return false;
+    const dias = Array.isArray(c.diasSemana) ? c.diasSemana : [];
+    if (!dias.includes(dia)) return false;
+    const ini = parseHHMM(c.horaInicio);
+    const fim = parseHHMM(c.horaFim);
+    if (ini == null || fim == null) return true;
+    return minutos >= ini && minutos <= fim;
+  });
+}
+
+function parseHHMM(str) {
+  if (!str || typeof str !== "string") return null;
+  const m = str.match(/^(\d{1,2}):(\d{2})$/);
+  if (!m) return null;
+  return parseInt(m[1], 10) * 60 + parseInt(m[2], 10);
+}
+
+function renderBanner() {
+  const el = document.getElementById("banner-campanhas");
+  if (!el) return;
+  if (!STATE.campanhasAtivas.length) {
+    el.style.display = "none";
+    el.innerHTML = "";
+    return;
+  }
+  el.style.display = "block";
+  el.innerHTML = STATE.campanhasAtivas.map(c => `
+    <div class="banner-camp">
+      🔥 <strong>${c.nome || "Campanha ativa"}</strong>
+      ${c.tipoBeneficio ? `· ${c.tipoBeneficio}` : ""}
+      ${c.horaInicio && c.horaFim ? `· ${c.horaInicio} às ${c.horaFim}` : ""}
+    </div>
+  `).join("");
+}
+
+// ================================================================
+// RENDER — TELAS
+// ================================================================
+window.abrirCategoria = function(catKey) {
+  const cat = CATALOGO[catKey];
+  if (!cat) return;
+  STATE.categoriaSel = catKey;
+
+  document.getElementById("tela-categorias").style.display = "none";
+  document.getElementById("tela-ofertas").style.display    = "block";
+  document.getElementById("tela-resgate").style.display    = "none";
+  document.getElementById("tela-voucher").style.display    = "none";
+
+  const tit = document.getElementById("ofertas-titulo");
+  tit.textContent = cat.titulo;
+  tit.style.color = cat.cor;
+
+  const lista = document.getElementById("ofertas-lista");
+  lista.innerHTML = cat.ofertas.map(o => `
+    <div class="oferta-card" style="border-color:${cat.cor}55">
+      <h3>${o.nome}</h3>
+      <p>${o.desc}</p>
+      <div class="oferta-meta">Tipo: <strong>${labelTipo(o.tipo)}</strong></div>
+      <button class="btn-resgatar" onclick="abrirResgate('${catKey}','${o.id}')">RESGATAR VANTAGEM</button>
+    </div>
+  `).join("");
+};
+
+function labelTipo(t) {
+  return ({ loja: "Loja", retirada: "Retirada", delivery: "Delivery" })[t] || t;
+}
+
+window.voltarCategorias = function() {
+  document.getElementById("tela-categorias").style.display = "block";
+  document.getElementById("tela-ofertas").style.display    = "none";
+  document.getElementById("tela-resgate").style.display    = "none";
+  document.getElementById("tela-voucher").style.display    = "none";
+};
+
+window.abrirResgate = function(catKey, ofertaId) {
+  const cat = CATALOGO[catKey];
+  const oferta = cat.ofertas.find(o => o.id === ofertaId);
+  if (!oferta) return;
+
+  STATE.categoriaSel = catKey;
+  STATE.ofertaSel    = oferta;
+
+  document.getElementById("tela-categorias").style.display = "none";
+  document.getElementById("tela-ofertas").style.display    = "none";
+  document.getElementById("tela-resgate").style.display    = "block";
+  document.getElementById("tela-voucher").style.display    = "none";
+
+  document.getElementById("resgate-oferta-nome").textContent = oferta.nome;
+  document.getElementById("resgate-oferta-desc").textContent = oferta.desc;
+  document.getElementById("resgate-categoria").textContent   = cat.titulo;
+  document.getElementById("resgate-validade").textContent    = diasValidosTexto();
+
+  tentarRecuperarCliente();
+  if (STATE.cliente) {
+    document.getElementById("resgate-nome").value     = STATE.cliente.nome     || "";
+    document.getElementById("resgate-whatsapp").value = STATE.cliente.whatsapp || "";
+  }
+  document.getElementById("resgate-msg").textContent = "";
+};
+
+window.confirmarResgate = async function() {
+  const btn = document.getElementById("btn-confirmar-resgate");
+  const msg = document.getElementById("resgate-msg");
+  const nome     = document.getElementById("resgate-nome").value.trim();
+  const whatsapp = document.getElementById("resgate-whatsapp").value.replace(/\D/g, "");
+
+  if (!nome || nome.length < 2)         { msg.textContent = "Informe seu nome.";       msg.style.color = "#E84040"; return; }
+  if (!whatsapp || whatsapp.length < 10){ msg.textContent = "WhatsApp inválido.";       msg.style.color = "#E84040"; return; }
+  if (!STATE.ofertaSel)                 { msg.textContent = "Oferta não selecionada."; msg.style.color = "#E84040"; return; }
+
+  btn.disabled = true;
+  btn.textContent = "Gerando voucher...";
+  salvarClienteLocal(nome, whatsapp);
+
+  try {
+    const cat    = CATALOGO[STATE.categoriaSel];
+    const oferta = STATE.ofertaSel;
+
+    const agora  = new Date();
+    const codigo = gerarCodigoVoucher();
+    const expira = calcularExpiracao(agora);
+
+    const campAtiva    = STATE.campanhasAtivas[0];
+    const campanhaNome = campAtiva ? (campAtiva.nome || "campanha_horario") : "organico";
+
+    const voucher = {
+      nome,
+      telefone: whatsapp,
+      campanha: campanhaNome,
+      categoria: STATE.categoriaSel,
+      categoriaTitulo: cat.titulo,
+      ofertaId: oferta.id,
+      oferta: oferta.nome,
+      ofertaDesc: oferta.desc,
+      tipo: oferta.tipo,
+      codigo_voucher: codigo,
+      status: "ATIVO",
+      data_criacao: agora.toISOString(),
+      data_expiracao: expira.toISOString(),
+      criadoEm: serverTimestamp(),
+    };
+
+    await addDoc(collection(db, "vouchers"), voucher);
+
+    await addDoc(collection(db, "eventos"), {
+      tipo: "voucher_criado",
+      codigo,
+      categoria: STATE.categoriaSel,
+      oferta: oferta.nome,
+      telefone: whatsapp,
+      nome,
+      dataISO: agora.toISOString(),
+    });
+
+    document.getElementById("tela-resgate").style.display = "none";
+    document.getElementById("tela-voucher").style.display = "block";
+
+    document.getElementById("v-codigo").textContent    = codigo;
+    document.getElementById("v-oferta").textContent    = oferta.nome;
+    document.getElementById("v-cliente").textContent   = `${nome} · ${formatarFone(whatsapp)}`;
+    document.getElementById("v-categoria").textContent = cat.titulo;
+    document.getElementById("v-tipo").textContent      = labelTipo(oferta.tipo);
+    document.getElementById("v-criado").textContent    = agora.toLocaleString("pt-BR");
+    document.getElementById("v-expira").textContent    = expira.toLocaleDateString("pt-BR");
+    document.getElementById("v-validade").textContent  = diasValidosTexto();
+
+    // Salvar dados do voucher pra usar no contato com a pizzaria
+    VOUCHER_ATUAL = {
+      codigo, nome, whatsapp,
+      oferta: oferta.nome,
+      categoria: cat.titulo,
+      tipo: oferta.tipo,
+    };
+
+  } catch (e) {
+    console.error("[BARROS] erro voucher:", e);
+    msg.textContent = "Erro ao gerar voucher. Tente novamente.";
+    msg.style.color = "#E84040";
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "RESGATAR VANTAGEM";
+  }
+};
+
+window.novoResgate = function() {
+  document.getElementById("tela-voucher").style.display = "none";
+  document.getElementById("tela-categorias").style.display = "block";
+};
+
+// ================================================================
+// FALAR COM A PIZZARIA — modal seletor de unidade
+// (só aparece DEPOIS do voucher gerado — final do funil)
+// ================================================================
+window.abrirSeletorUnidade = function() {
+  document.getElementById("modal-unidade").style.display = "flex";
+};
+
+window.fecharSeletorUnidade = function() {
+  document.getElementById("modal-unidade").style.display = "none";
+};
+
+window.escolherUnidade = function(unidadeId) {
+  const u = PIZZARIA.unidades.find(x => x.id === unidadeId);
+  if (!u || !VOUCHER_ATUAL) return;
+
+  const msg = encodeURIComponent(
+    `Olá ${PIZZARIA.nome} - ${u.nome}!\n\n` +
+    `Acabei de gerar o voucher *${VOUCHER_ATUAL.codigo}* da promoção:\n` +
+    `🎁 ${VOUCHER_ATUAL.oferta}\n` +
+    `📂 ${VOUCHER_ATUAL.categoria}\n` +
+    `📦 Tipo: ${labelTipo(VOUCHER_ATUAL.tipo)}\n\n` +
+    `Gostaria de aproveitar.\n\n` +
+    `_${VOUCHER_ATUAL.nome}_`
+  );
+
+  // Registrar evento de contato
+  try {
+    addDoc(collection(db, "eventos"), {
+      tipo: "cliente_contatou_unidade",
+      codigo: VOUCHER_ATUAL.codigo,
+      unidade: u.id,
+      unidadeNome: u.nome,
+      nome: VOUCHER_ATUAL.nome,
+      telefone: VOUCHER_ATUAL.whatsapp,
+      dataISO: new Date().toISOString(),
+    });
+  } catch (e) {}
+
+  fecharSeletorUnidade();
+  window.open(`https://wa.me/${u.whatsapp}?text=${msg}`, "_blank");
+};
+
+function formatarFone(fone) {
+  if (!fone) return "—";
+  const f = fone.replace(/\D/g, "");
+  if (f.length === 11) return `(${f.slice(0,2)}) ${f.slice(2,3)} ${f.slice(3,7)}-${f.slice(7)}`;
+  if (f.length === 10) return `(${f.slice(0,2)}) ${f.slice(2,6)}-${f.slice(6)}`;
+  return fone;
+}
+
+window.addEventListener("DOMContentLoaded", () => {
+  tentarRecuperarCliente();
+  escutarCampanhas();
+});
+</script>
+
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Playfair+Display:wght@700;900&family=DM+Sans:wght@400;600;800;900&family=JetBrains+Mono:wght@600&display=swap');
+*{box-sizing:border-box;margin:0;padding:0}
+:root{--ouro:#E5A514;--ouro2:#FFD35C;--marrom:#1A0E05;--card:rgba(5,5,4,.76);--muted:#d7c4a8;--borda:rgba(229,165,20,.24)}
+body{min-height:100vh;font-family:'DM Sans',sans-serif;color:#fff;background:radial-gradient(circle at top,#3a1c08 0,#140905 38%,#050302 100%);padding:24px 18px;display:flex;align-items:flex-start;justify-content:center}
+.pagina{width:100%;max-width:540px;text-align:center}
+.logo{width:min(320px,78vw);display:block;margin:0 auto 16px;filter:drop-shadow(0 10px 24px rgba(0,0,0,.45))}
+.marca{font-family:'Playfair Display',serif;font-size:clamp(34px,9vw,58px);font-weight:900;color:#FFD36A;line-height:1;margin-bottom:16px}
+.card{background:var(--card);border:1px solid var(--borda);border-radius:30px;padding:26px 20px;box-shadow:0 24px 55px rgba(0,0,0,.42)}
+.selo{display:inline-flex;padding:10px 18px;border-radius:999px;border:1px solid rgba(46,204,113,.5);background:rgba(31,92,42,.3);color:#86F0AA;font-weight:900;font-size:14px;text-transform:uppercase;margin-bottom:18px}
+.titulo{font-size:clamp(28px,7vw,42px);font-weight:900;line-height:1.1;margin-bottom:10px}
+.desc{font-size:16px;color:var(--muted);line-height:1.45;margin-bottom:20px}
+
+#banner-campanhas{margin:-6px 0 14px;display:none}
+.banner-camp{background:linear-gradient(135deg,rgba(232,64,64,0.18),rgba(232,194,58,0.12));border:1px solid rgba(232,194,58,0.35);color:#FFD36A;border-radius:14px;padding:10px 12px;font-size:13px;margin-bottom:6px;text-align:left}
+
+.beneficios{display:grid;gap:14px;text-align:left}
+.beneficio{border:1px solid var(--borda);background:rgba(255,255,255,.055);border-radius:22px;padding:18px;cursor:pointer;transition:transform .15s,border-color .15s}
+.beneficio:hover{border-color:var(--ouro2);transform:translateY(-1px)}
+.beneficio h3{font-size:20px;margin-bottom:6px}
+.beneficio p{color:var(--muted);font-size:14px;line-height:1.4}
+
+.ofertas-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;text-align:left;gap:10px}
+#ofertas-titulo{font-size:22px;font-weight:900;flex:1}
+.btn-voltar{background:none;border:1px solid var(--borda);color:#fff;border-radius:12px;padding:6px 12px;font-size:12px;cursor:pointer;font-weight:700}
+.oferta-card{background:rgba(255,255,255,.05);border:1px solid var(--borda);border-radius:18px;padding:16px;margin-bottom:12px;text-align:left}
+.oferta-card h3{font-size:18px;margin-bottom:6px}
+.oferta-card p{color:var(--muted);font-size:14px;line-height:1.4;margin-bottom:8px}
+.oferta-meta{font-size:12px;color:rgba(255,255,255,.6);margin-bottom:10px}
+.btn-resgatar{display:block;width:100%;text-align:center;border-radius:14px;background:linear-gradient(135deg,var(--ouro2),#DA9300);color:#170702;font-weight:900;padding:12px;text-transform:uppercase;border:0;cursor:pointer;font-size:14px}
+
+.resgate-info{background:rgba(255,255,255,.04);border:1px solid var(--borda);border-radius:16px;padding:14px;margin-bottom:14px;text-align:left}
+.resgate-info .lab{font-size:11px;color:rgba(255,255,255,.5);text-transform:uppercase;letter-spacing:1px}
+.resgate-info .val{font-size:14px;color:#fff;font-weight:700;margin-top:2px}
+.campo{margin-bottom:14px}
+.campo input{width:100%;height:54px;border-radius:14px;border:1.5px solid var(--borda);background:rgba(255,255,255,.06);color:#fff;font-size:16px;padding:0 16px;outline:none}
+.campo input:focus{border-color:var(--ouro);box-shadow:0 0 0 3px rgba(229,165,20,.15)}
+.btn-confirmar{width:100%;border:0;border-radius:14px;background:linear-gradient(135deg,#FFD35C,#DA9300);color:#170702;font-size:16px;font-weight:900;padding:14px;text-transform:uppercase;cursor:pointer}
+.aviso{font-size:11px;color:rgba(255,255,255,.55);margin-top:10px;line-height:1.5;text-align:left}
+#resgate-msg{margin-top:10px;font-weight:700;min-height:18px;text-align:center}
+
+.voucher-card{border:1.5px dashed var(--ouro);background:rgba(229,165,20,0.06);border-radius:22px;padding:20px 18px;text-align:left;margin-bottom:16px}
+.voucher-tag{display:inline-block;background:rgba(61,186,110,0.15);color:#86F0AA;padding:4px 10px;border-radius:999px;font-size:11px;font-weight:900;letter-spacing:1px;margin-bottom:10px}
+.voucher-codigo{font-family:'JetBrains Mono',monospace;font-size:20px;font-weight:900;color:#FFD36A;margin-bottom:12px;word-break:break-all;letter-spacing:1px}
+.voucher-row{display:flex;justify-content:space-between;gap:10px;padding:6px 0;border-bottom:1px dashed rgba(255,255,255,0.08);font-size:13px}
+.voucher-row:last-child{border-bottom:none}
+.voucher-row .l{color:rgba(255,255,255,0.55);text-transform:uppercase;font-size:10px;letter-spacing:1px}
+.voucher-row .v{color:#fff;font-weight:700;text-align:right;flex:1;margin-left:10px;word-break:break-word}
+.voucher-rules{background:rgba(232,64,64,0.08);border:1px solid rgba(232,64,64,0.25);border-radius:14px;padding:10px 12px;color:#ffb3a8;font-size:12px;margin-top:12px;line-height:1.45}
+
+.obs{font-size:12px;color:rgba(255,255,255,.5);margin-top:14px;line-height:1.5}
+.voltar-final{display:inline-block;margin-top:18px;color:rgba(255,255,255,.55);font-size:13px;text-decoration:none}
+</style>
+</head>
+<body>
+<div class="pagina">
+  <img class="logo" src="assets/logo-barros.png" alt="Pizzaria Barros">
+  <div class="marca">Pizzaria Barros</div>
+
+  <div id="banner-campanhas"></div>
+
+  <div class="card">
+
+    <!-- TELA 1: CATEGORIAS -->
+    <div id="tela-categorias">
+      <div class="selo">🎁 Benefícios Barros</div>
+      <div class="titulo">Suas vantagens estão aqui</div>
+      <div class="desc">Escolha uma categoria e veja as ofertas disponíveis para resgate.</div>
+      <div class="beneficios">
+        <div class="beneficio" onclick="abrirCategoria('hoje')">
+          <h3>🍕 Oferta especial de hoje</h3>
+          <p>Vantagens preparadas para quem quer aproveitar a Pizzaria Barros hoje.</p>
+        </div>
+        <div class="beneficio" onclick="abrirCategoria('familia')">
+          <h3>👨‍👩‍👧 Benefício família</h3>
+          <p>Condições para quem vem com a família curtir um momento especial.</p>
+        </div>
+        <div class="beneficio" onclick="abrirCategoria('regiao')">
+          <h3>📍 Vantagem da sua região</h3>
+          <p>Benefícios que variam conforme sua região e campanha de acesso.</p>
+        </div>
+        <div class="beneficio" onclick="abrirCategoria('relampago')">
+          <h3>🔥 Promoção relâmpago</h3>
+          <p>Algumas vantagens são liberadas por tempo limitado.</p>
+        </div>
+      </div>
+      <div class="obs">As condições podem variar conforme dia, campanha, unidade, disponibilidade e região.</div>
+    </div>
+
+    <!-- TELA 2: OFERTAS DA CATEGORIA -->
+    <div id="tela-ofertas" style="display:none">
+      <div class="ofertas-header">
+        <div id="ofertas-titulo">—</div>
+        <button class="btn-voltar" onclick="voltarCategorias()">← Voltar</button>
+      </div>
+      <div id="ofertas-lista"></div>
+    </div>
+
+    <!-- TELA 3: RESGATE (form) -->
+    <div id="tela-resgate" style="display:none">
+      <div class="ofertas-header">
+        <div style="font-size:18px;font-weight:900;flex:1">Confirmar resgate</div>
+        <button class="btn-voltar" onclick="voltarCategorias()">← Cancelar</button>
+      </div>
+      <div class="resgate-info">
+        <div class="lab">Categoria</div>
+        <div class="val" id="resgate-categoria">—</div>
+        <div class="lab" style="margin-top:10px">Oferta</div>
+        <div class="val" id="resgate-oferta-nome">—</div>
+        <div id="resgate-oferta-desc" style="color:var(--muted);font-size:13px;margin-top:4px">—</div>
+      </div>
+      <div class="campo"><input type="text" id="resgate-nome" placeholder="Seu nome" autocomplete="name"></div>
+      <div class="campo"><input type="tel" id="resgate-whatsapp" placeholder="Seu WhatsApp com DDD" inputmode="numeric" oninput="this.value=this.value.replace(/[^0-9]/g,'')" maxlength="11"></div>
+      <button class="btn-confirmar" id="btn-confirmar-resgate" onclick="confirmarResgate()">RESGATAR VANTAGEM</button>
+      <div id="resgate-msg"></div>
+      <div class="aviso">⚠ <span id="resgate-validade">—</span><br>Validade do voucher: 3 dias após o resgate.</div>
+    </div>
+
+    <!-- TELA 4: VOUCHER GERADO -->
+    <div id="tela-voucher" style="display:none">
+      <div class="voucher-card">
+        <span class="voucher-tag">✓ VOUCHER ATIVO</span>
+        <div class="voucher-codigo" id="v-codigo">—</div>
+        <div class="voucher-row"><span class="l">Oferta</span>     <span class="v" id="v-oferta">—</span></div>
+        <div class="voucher-row"><span class="l">Cliente</span>    <span class="v" id="v-cliente">—</span></div>
+        <div class="voucher-row"><span class="l">Categoria</span>  <span class="v" id="v-categoria">—</span></div>
+        <div class="voucher-row"><span class="l">Tipo</span>       <span class="v" id="v-tipo">—</span></div>
+        <div class="voucher-row"><span class="l">Criado em</span>  <span class="v" id="v-criado">—</span></div>
+        <div class="voucher-row"><span class="l">Expira em</span>  <span class="v" id="v-expira">—</span></div>
+        <div class="voucher-rules">
+          <strong>Regras de uso:</strong><br>
+          <span id="v-validade">—</span><br>
+          Não válido em sextas, sábados, domingos e feriados.<br>
+          Apresente o código ao operador da Pizzaria Barros.
+        </div>
+      </div>
+      <button class="btn-confirmar" onclick="abrirSeletorUnidade()" style="background:linear-gradient(135deg,#25D366,#128C7E);margin-bottom:10px">
+        💬 FALAR COM A PIZZARIA
+      </button>
+      <button class="btn-confirmar" onclick="novoResgate()" style="background:rgba(255,255,255,0.08);color:#fff">
+        Ver outras vantagens
+      </button>
+    </div>
+
+  </div>
+  <a class="voltar-final" href="index.html">Voltar para o cadastro</a>
+</div>
+
+<!-- ============================================== -->
+<!-- MODAL — Escolher unidade da pizzaria            -->
+<!-- ============================================== -->
+<div id="modal-unidade" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.85);z-index:9999;align-items:center;justify-content:center;padding:20px">
+  <div style="background:#1A0E05;border:1px solid rgba(229,165,20,0.3);border-radius:20px;padding:24px;max-width:400px;width:100%;text-align:center">
+    <div style="font-size:14px;color:#FFD36A;font-weight:900;letter-spacing:1px;text-transform:uppercase;margin-bottom:6px">
+      Escolha a unidade
+    </div>
+    <div style="font-size:13px;color:#d7c4a8;margin-bottom:18px;line-height:1.45">
+      Com qual unidade da Pizzaria Barros você quer falar?
+    </div>
+
+    <div style="display:flex;flex-direction:column;gap:10px;margin-bottom:14px">
+      <button onclick="escolherUnidade('caruaru')" style="background:rgba(200,74,42,0.15);border:1.5px solid #C84A2A;color:#fff;padding:14px 16px;border-radius:14px;cursor:pointer;text-align:left">
+        <div style="font-size:15px;font-weight:900;margin-bottom:2px">🍕 Av. Caruaru</div>
+        <div style="font-size:12px;color:#FFD36A;font-family:monospace">+55 81 97100-4885</div>
+      </button>
+      <button onclick="escolherUnidade('brasil')" style="background:rgba(200,134,10,0.15);border:1.5px solid #C8860A;color:#fff;padding:14px 16px;border-radius:14px;cursor:pointer;text-align:left">
+        <div style="font-size:15px;font-weight:900;margin-bottom:2px">🍕 Av. Brasil</div>
+        <div style="font-size:12px;color:#FFD36A;font-family:monospace">+55 81 99791-4845</div>
+      </button>
+    </div>
+
+    <button onclick="fecharSeletorUnidade()" style="background:none;border:1px solid rgba(255,255,255,0.2);color:rgba(255,255,255,0.6);padding:8px 16px;border-radius:10px;font-size:12px;cursor:pointer">
+      Cancelar
+    </button>
+  </div>
+</div>
+</body>
+</html>

@@ -1,0 +1,336 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Cliente Barros tem vantagem</title>
+<meta name="description" content="Cadastre e libere seu prêmio na Pizzaria Barros.">
+<meta property="og:title" content="🍕 Cliente Barros tem vantagem">
+<meta property="og:description" content="Cadastre e libere seu prêmio.">
+<meta property="og:image" content="https://mellow-tarsier-298caf.netlify.app/preview.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="theme-color" content="#140905">
+<!-- Firebase -->
+<script type="module">
+  import { initializeApp } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-app.js";
+  import { getFirestore, collection, addDoc, query, where, getDocs, serverTimestamp }
+    from "https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js";
+
+  // ================================================================
+  // FIREBASE CONFIG — substitua pelos seus dados reais
+  // ================================================================
+  const firebaseConfig = {
+  apiKey: "AIzaSyBY1brZURLyODjXORwVeQSltf3Ok5ykK-s",
+  authDomain: "barros-intel.firebaseapp.com",
+  projectId: "barros-intel",
+  storageBucket: "barros-intel.firebasestorage.app",
+  messagingSenderId: "669728431238",
+  appId: "1:669728431238:web:02d293759d85688e220507"
+};
+
+  const app = initializeApp(firebaseConfig);
+  const db  = getFirestore(app);
+
+  // ================================================================
+  // CAPTURA DE CONTEXTO — origem, campanha, sessao, GPS
+  // ================================================================
+  const params   = new URLSearchParams(window.location.search);
+  const origem   = params.get("origem")   || "direto";
+  const campanha = params.get("campanha") || "organico";
+  const ref      = params.get("ref")      || "";
+  const sessaoId = `sess_${Date.now()}_${Math.random().toString(36).slice(2,8)}`;
+  const userAgent = navigator.userAgent;
+  const agora    = new Date();
+
+  let gpsLat = null, gpsLng = null;
+  let clientePendente = null;
+
+  // ================================================================
+  // SEGMENTACAO AUTOMATICA
+  // ================================================================
+  function definirSegmento(origem, campanha) {
+    const txt = (origem + " " + campanha).toLowerCase();
+    if (/promo|desconto|oferta|cupom|gratis/.test(txt)) return "promocao";
+    if (/delivery|ifood|whatsapp|entrega|moto/.test(txt)) return "comodidade";
+    if (/mesa|salao|familia|ambiente|local|presencial/.test(txt)) return "conforto";
+    return "curioso";
+  }
+
+  // ================================================================
+  // FUNCAO DE DISPARO WHATSAPP
+  // [INTEGRACAO] Evolution API ou Meta WhatsApp Cloud API
+  // ================================================================
+  async function enviarMensagemBoasVindas(cliente) {
+    const mensagem = `Ola, ${cliente.nome}! pizza Seja bem-vindo(a) a lista especial da Pizzaria Barros. Agora voce recebera beneficios exclusivos, novidades e ofertas especiais. Obrigado por se cadastrar!`;
+
+    // [EVOLUTION API] Descomentar quando tiver a API configurada:
+    // const response = await fetch("http://SEU_SERVIDOR:8080/message/sendText/barros-pizzaria", {
+    //   method: "POST",
+    //   headers: { "apikey": "SUA_EVOLUTION_KEY", "Content-Type": "application/json" },
+    //   body: JSON.stringify({
+    //     number: cliente.whatsapp.replace(/\D/g, ""),
+    //     options: { delay: 1500, presence: "composing" },
+    //     textMessage: { text: mensagem }
+    //   })
+    // });
+
+    // [META WHATSAPP CLOUD API] Descomentar quando configurado:
+    // const response = await fetch("https://graph.facebook.com/v18.0/SEU_PHONE_ID/messages", {
+    //   method: "POST",
+    //   headers: { "Authorization": "Bearer SEU_TOKEN", "Content-Type": "application/json" },
+    //   body: JSON.stringify({
+    //     messaging_product: "whatsapp",
+    //     to: cliente.whatsapp.replace(/\D/g, ""),
+    //     type: "text",
+    //     text: { body: mensagem }
+    //   })
+    // });
+
+    // Por enquanto: log local + link direto
+    console.log("[BARROS INTEL] Mensagem preparada para:", cliente.whatsapp);
+    return { sucesso: true, metodo: "pendente_api" };
+  }
+
+  // ================================================================
+  // CADASTRO DO CLIENTE — FLUXO CONDUZIDO V6
+  // ================================================================
+  window.cadastrarCliente = async function() {
+    const nome      = document.getElementById("nome").value.trim();
+    const whatsapp  = document.getElementById("whatsapp").value.replace(/\D/g, "");
+
+    if (!nome || nome.length < 2) {
+      mostrarErro("Por favor, informe seu nome completo.");
+      return;
+    }
+    if (!whatsapp || whatsapp.length < 10) {
+      mostrarErro("Informe um WhatsApp valido com DDD.");
+      return;
+    }
+
+    clientePendente = { nome, whatsapp };
+    document.getElementById("form-cadastro").style.display = "none";
+    document.getElementById("tela-localizacao").style.display = "block";
+  };
+
+  window.liberarLocalizacao = function() {
+    const btn = document.getElementById("btn-localizacao");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "Identificando sua região...";
+    }
+
+    if (!navigator.geolocation) {
+      salvarClienteComFluxo();
+      return;
+    }
+
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        gpsLat = pos.coords.latitude;
+        gpsLng = pos.coords.longitude;
+        salvarClienteComFluxo();
+      },
+      () => {
+        salvarClienteComFluxo();
+      },
+      { enableHighAccuracy: true, timeout: 12000, maximumAge: 0 }
+    );
+  };
+
+  async function salvarClienteComFluxo() {
+    if (!clientePendente) return;
+
+    const { nome, whatsapp } = clientePendente;
+    const msgEl = document.getElementById("msg-status-localizacao");
+    if (msgEl) msgEl.textContent = "Salvando seu cadastro...";
+
+    try {
+      const q = query(collection(db, "clientes"), where("whatsapp", "==", whatsapp));
+      const snap = await getDocs(q);
+      const jaExiste = !snap.empty;
+      const segmento = definirSegmento(origem, campanha);
+
+      const dadosCliente = {
+        nome,
+        whatsapp,
+        origem,
+        campanha,
+        ref,
+        segmento,
+        sessaoId,
+        userAgent,
+        gpsLat,
+        gpsLng,
+        possuiLocalizacao: !!(gpsLat && gpsLng),
+        tipo: jaExiste ? "recorrente" : "novo",
+        primeiraMensagemEnviada: false,
+        statusMensagem: "pendente",
+        erroMensagem: null,
+        dataCadastro: serverTimestamp(),
+        dataISO: new Date().toISOString(),
+        hora: new Date().toLocaleTimeString("pt-BR"),
+        data: new Date().toLocaleDateString("pt-BR"),
+      };
+
+      if (!jaExiste) {
+        await addDoc(collection(db, "clientes"), dadosCliente);
+        try {
+          await enviarMensagemBoasVindas({ nome, whatsapp });
+        } catch (errWpp) {
+          console.warn("[BARROS INTEL] Falha no disparo WPP:", errWpp);
+        }
+      } else {
+        await addDoc(collection(db, "acessos"), {
+          whatsapp,
+          nome,
+          origem,
+          campanha,
+          sessaoId,
+          gpsLat,
+          gpsLng,
+          possuiLocalizacao: !!(gpsLat && gpsLng),
+          dataISO: new Date().toISOString(),
+          tipo: "retorno",
+        });
+      }
+
+      await addDoc(collection(db, "interesse_anonimo"), {
+        origem,
+        campanha,
+        tipoEvento: "cadastro",
+        sessaoId,
+        gpsLat,
+        gpsLng,
+        possuiLocalizacao: !!(gpsLat && gpsLng),
+        dataISO: new Date().toISOString(),
+      });
+
+      mostrarSucesso(nome, jaExiste);
+    } catch (err) {
+      console.error("[BARROS INTEL] Erro ao salvar:", err);
+      if (msgEl) {
+        msgEl.textContent = "Ocorreu um erro. Tente novamente.";
+        msgEl.style.color = "#E84040";
+      }
+      const btn = document.getElementById("btn-localizacao");
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "LIBERAR VANTAGENS DA MINHA REGIÃO";
+      }
+    }
+  }
+
+  function mostrarSucesso(nome, jaExistia) {
+    document.getElementById("tela-localizacao").style.display = "none";
+    const sucEl = document.getElementById("tela-sucesso");
+    sucEl.style.display = "block";
+    document.getElementById("nome-sucesso").textContent = nome.split(" ")[0];
+    document.getElementById("msg-retorno").textContent = jaExistia
+      ? "Você já está na nossa lista. Preparamos uma seleção especial de vantagens para você."
+      : "Você já está na lista de benefícios da Pizzaria Barros. Preparamos uma seleção especial de vantagens para você.";
+  }
+
+  function mostrarErro(msg) {
+    const el = document.getElementById("msg-status");
+    el.textContent = msg;
+    el.style.color = "#E84040";
+    el.style.display = "block";
+  }
+
+  // Registrar acesso anonimo (mesmo sem cadastro)
+  window.addEventListener("load", async () => {
+    try {
+      await addDoc(collection(db, "interesse_anonimo"), {
+        origem,
+        campanha,
+        ref,
+        tipoEvento: "visualizou",
+        sessaoId,
+        userAgent,
+        gpsLat,
+        gpsLng,
+        dataISO: agora.toISOString(),
+      });
+    } catch (e) { console.warn("Acesso anonimo nao salvo:", e); }
+  });
+</script>
+
+
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Playfair+Display:wght@700;900&family=DM+Sans:wght@400;500;700;800&display=swap');
+*{box-sizing:border-box;margin:0;padding:0}
+:root{--marrom:#3D1F0A;--marrom2:#1a0904;--ouro:#E5A514;--ouro2:#FFC94B;--creme:#FFF7EA;--texto:#fffaf0;--muted:#dcc8aa;--borda:rgba(229,165,20,.28);--verde:#2ecc71}
+html,body{min-height:100vh;font-family:'DM Sans',sans-serif;background:radial-gradient(circle at 50% 0%,#4b1f0d 0,#190804 42%,#070302 100%);color:var(--texto)}
+body::before{content:'';position:fixed;inset:0;background:radial-gradient(circle at 50% 25%,rgba(229,165,20,.12),transparent 35%),linear-gradient(180deg,rgba(0,0,0,.08),rgba(0,0,0,.45));pointer-events:none}
+.pagina{position:relative;z-index:1;min-height:100vh;display:flex;flex-direction:column;align-items:center;padding:30px 18px 34px}
+.header{width:100%;max-width:520px;text-align:center;padding-top:4px;margin-bottom:22px}
+.logo-img{width:min(360px,82vw);height:auto;display:block;margin:0 auto 24px;filter:drop-shadow(0 10px 24px rgba(0,0,0,.45));opacity:.88}
+.logo-nome{font-family:'Playfair Display',serif;font-size:clamp(38px,10vw,64px);font-weight:900;color:#FFD36A;letter-spacing:.5px;text-shadow:0 3px 18px rgba(0,0,0,.38);line-height:1}
+.badge{display:inline-flex;align-items:center;gap:10px;margin:26px auto 34px;padding:13px 25px;border-radius:999px;border:2px solid rgba(46,204,113,.62);background:rgba(31,92,42,.32);color:#86F0AA;font-weight:800;font-size:clamp(16px,4vw,22px);letter-spacing:.5px;text-transform:uppercase}
+.card{width:100%;max-width:520px;background:rgba(5,5,4,.72);border:1px solid var(--borda);border-radius:28px;padding:30px 24px 20px;box-shadow:0 22px 50px rgba(0,0,0,.42), inset 0 0 0 1px rgba(255,255,255,.03);backdrop-filter:blur(4px)}
+.titulo{font-size:clamp(34px,8.4vw,52px);font-weight:900;line-height:1.15;text-align:center;margin-bottom:22px;color:#fff}
+.desc{font-size:clamp(17px,4.3vw,22px);line-height:1.55;text-align:center;color:var(--muted);margin:0 auto 28px;max-width:440px}
+.chamada{display:flex;align-items:center;justify-content:center;gap:10px;font-size:clamp(25px,6.5vw,36px);font-weight:900;text-align:center;margin-bottom:28px;line-height:1.2;color:#fff}
+.campo{margin-bottom:18px}
+.campo input{width:100%;height:68px;border-radius:22px;border:1.5px solid rgba(229,165,20,.25);background:rgba(255,255,255,.06);color:#fff;font-size:22px;padding:0 20px;outline:none}
+.campo input::placeholder{color:rgba(255,255,255,.55)}
+.campo input:focus{border-color:var(--ouro);box-shadow:0 0 0 4px rgba(229,165,20,.14)}
+.btn-principal{width:100%;border:0;border-radius:22px;background:linear-gradient(135deg,#FFD35C,#DA9300);color:#170702;font-size:clamp(20px,5vw,28px);font-weight:900;padding:20px 14px;text-transform:uppercase;cursor:pointer;box-shadow:0 10px 24px rgba(229,165,20,.26)}
+.autorizacao{font-size:13px;line-height:1.45;text-align:center;color:rgba(255,255,255,.65);margin:16px 6px 18px}
+.beneficios-finais{display:grid;gap:10px;color:#f7ead5;font-size:16px;margin-top:12px}
+.beneficios-finais div{display:flex;align-items:center;gap:10px}
+#msg-status{margin-top:14px;text-align:center;font-weight:700;min-height:22px}
+.erro{color:#ff8b75}.ok{color:#86F0AA}
+#tela-sucesso{display:none;text-align:center;padding:18px 4px}
+.sucesso-icon{font-size:56px;margin-bottom:12px}
+.sucesso-titulo{font-size:34px;font-weight:900;line-height:1.15;margin-bottom:14px}
+.sucesso-desc{color:var(--muted);font-size:18px;line-height:1.5;margin-bottom:20px}
+.btn-wpp{display:block;text-decoration:none;border-radius:18px;background:#25D366;color:#061b0d;font-weight:900;padding:16px}
+.tela-localizacao{display:none;text-align:center;padding:12px 2px}
+.localizacao-icon{font-size:52px;margin-bottom:12px}
+.localizacao-titulo{font-size:clamp(30px,7vw,44px);font-weight:900;line-height:1.15;margin-bottom:16px;color:#fff}
+.localizacao-desc{color:var(--muted);font-size:clamp(17px,4vw,21px);line-height:1.5;margin-bottom:22px}
+.btn-beneficios{display:block;text-decoration:none;border-radius:22px;background:linear-gradient(135deg,#FFD35C,#DA9300);color:#170702;font-weight:900;padding:18px 14px;text-transform:uppercase;box-shadow:0 10px 24px rgba(229,165,20,.26)}
+.rodape{max-width:520px;text-align:center;color:rgba(255,255,255,.45);font-size:13px;margin-top:20px;line-height:1.55}
+.admin-link{margin-top:8px;color:rgba(255,255,255,.35);font-size:12px;text-decoration:none}
+</style>
+</head>
+<body>
+<div class="pagina">
+  <div class="header">
+    <img class="logo-img" src="assets/logo-barros.png" alt="Pizzaria Barros">
+    <div class="logo-nome">Pizzaria Barros</div>
+    <div class="badge">● Benefícios Barros</div>
+  </div>
+  <div class="card">
+    <div id="form-cadastro">
+      <div class="titulo">Cliente Barros tem vantagem</div>
+      <div class="desc">Cadastre-se para receber benefícios, novidades e ofertas especiais.</div>
+      <div class="chamada"><span>🎁</span><span>Ganhe benefícios exclusivos</span></div>
+      <div class="campo"><input type="text" id="nome" placeholder="Seu nome" autocomplete="name" inputmode="text"></div>
+      <div class="campo"><input type="tel" id="whatsapp" placeholder="Seu WhatsApp com DDD" autocomplete="tel" inputmode="numeric" oninput="this.value=this.value.replace(/[^0-9]/g,'')" maxlength="11"></div>
+      <button class="btn-principal" id="btn-cadastrar" onclick="cadastrarCliente()">Quero receber benefícios</button>
+      <div id="msg-status"></div>
+      <div class="autorizacao">Ao se cadastrar, você autoriza contato da Pizzaria Barros pelo WhatsApp.</div>
+      <div class="beneficios-finais"><div>🍕 Receba ofertas especiais.</div><div>🎁 Participe de ações exclusivas.</div><div>📲 Atendimento pelo WhatsApp.</div></div>
+    </div>
+    <div id="tela-localizacao" class="tela-localizacao">
+      <div class="localizacao-icon">📍</div>
+      <div class="localizacao-titulo">Vantagens da sua região</div>
+      <div class="localizacao-desc">Agora falta só um passo para liberar benefícios mais adequados para você.<br><br>Toque abaixo para identificar sua região e continuar.</div>
+      <button class="btn-principal" id="btn-localizacao" onclick="liberarLocalizacao()">LIBERAR VANTAGENS DA MINHA REGIÃO</button>
+      <div id="msg-status-localizacao" class="autorizacao">Usaremos apenas seu ponto aproximado.</div>
+    </div>
+    <div id="tela-sucesso">
+      <div class="sucesso-icon">✅</div><div class="sucesso-titulo">Cadastro realizado,<br><span id="nome-sucesso"></span>!</div>
+      <div class="sucesso-desc" id="msg-retorno">Você já está na lista de benefícios da Pizzaria Barros.</div>
+      <a class="btn-beneficios" href="beneficios.html">🎁 VER MEUS BENEFÍCIOS</a>
+    </div>
+  </div>
+  <a class="admin-link" href="admin.html">Acesso administrativo</a>
+  <div class="rodape"><strong>Pizzaria e Comedoria Barros</strong><br>Caruaru PE</div>
+</div>
+</body>
+</html>

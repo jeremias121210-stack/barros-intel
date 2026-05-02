@@ -1,0 +1,4356 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title><img class="brand-logo-img" src="assets/logo-barros.png" alt="Pizzaria Barros"><span>Barros Intel</span> - ADM</title>
+<meta name="robots" content="noindex, nofollow">
+
+<!-- Firebase -->
+<script type="module">
+import { initializeApp }
+  from "https://www.gstatic.com/firebasejs/10.7.1/firebase-app.js";
+import {
+  getFirestore, collection, onSnapshot, addDoc, updateDoc,
+  query, orderBy, limit, where, getDocs, doc, serverTimestamp, deleteDoc
+} from "https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js";
+
+// ================================================================
+// FIREBASE CONFIG
+// ================================================================
+const firebaseConfig = {
+  apiKey: "AIzaSyBY1brZURLyODjXORwVeQSltf3Ok5ykK-s",
+  authDomain: "barros-intel.firebaseapp.com",
+  projectId: "barros-intel",
+  storageBucket: "barros-intel.firebasestorage.app",
+  messagingSenderId: "669728431238",
+  appId: "1:669728431238:web:02d293759d85688e220507"
+};
+
+// ================================================================
+// ESTADO GLOBAL
+// ================================================================
+const ESTADO = {
+  autenticado: false,
+  clientes: [],
+  anonimos: [],
+  concorrentes: [],
+  feedEventos: [],
+  abaMapa: "todos",
+  abaAdmin: "overview",
+  db: null,
+  mapaCanvas: null,
+  // === NOVO MÓDULO V11 (vouchers/bairros/campanhas/sugestoes) ===
+  vouchers: [],
+  bairros: [],
+  campanhasHorario: [],
+  sugestoesIA: [],
+  voucherBuscaResultado: [],
+  // === NOVO MÓDULO V12 (leads facebook) ===
+  leadsFacebook: [],
+  // === NOVO MÓDULO V14 (multi-perfil) ===
+  sessao: null, // { usuario, nome, perfil, master, usuarioId }
+  usuarios: [],
+  auditoria: [],
+};
+
+// ================================================================
+// SENHA ADM — trocar para variavel de ambiente ou Firebase Auth
+// ================================================================
+const SENHA_ADM = "barros2025";
+const BARROS_INTEL_VERSION = "V8-LOGIN-RAIZ-CORRIGIDO";
+
+// ================================================================
+// UNIDADES
+// ================================================================
+const UNIDADES = [
+  { id: "brasil",  nome: "Av. Brasil",  whatsapp: "5581997914845", whatsappFmt: "+55 81 99791-4845", lat: -8.2835, lng: -35.9753, cor: "#C8860A" },
+  { id: "caruaru", nome: "Av. Caruaru", whatsapp: "5581971004885", whatsappFmt: "+55 81 97100-4885", lat: -8.2760, lng: -35.9680, cor: "#C84A2A" },
+];
+
+// ================================================================
+// HAVERSINE
+// ================================================================
+function haversine(lat1, lng1, lat2, lng2) {
+  const R = 6371;
+  const dLat = (lat2 - lat1) * Math.PI / 180;
+  const dLng = (lng2 - lng1) * Math.PI / 180;
+  const a = Math.sin(dLat/2)**2 +
+    Math.cos(lat1*Math.PI/180)*Math.cos(lat2*Math.PI/180)*Math.sin(dLng/2)**2;
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+}
+
+function getZona(dist) {
+  if (dist <= 3) return { zona: "verde",    label: "Dominio",  cor: "#3DBA6E" };
+  if (dist <= 6) return { zona: "amarela",  label: "Disputa",  cor: "#E8C23A" };
+  return              { zona: "vermelha", label: "Limite",   cor: "#E84040" };
+}
+
+function calcularUnidade(lat, lng) {
+  let best = UNIDADES[0], min = Infinity;
+  for (const u of UNIDADES) {
+    const d = haversine(lat, lng, u.lat, u.lng);
+    if (d < min) { min = d; best = u; }
+  }
+  return { unidade: best, dist: parseFloat(min.toFixed(2)), ...getZona(parseFloat(min.toFixed(2))) };
+}
+
+// ================================================================
+// SEGMENTACAO
+// ================================================================
+function definirSegmento(origem = "", campanha = "") {
+  const txt = (origem + " " + campanha).toLowerCase();
+  if (/promo|desconto|oferta|cupom|gratis/.test(txt)) return "promocao";
+  if (/delivery|ifood|whatsapp|entrega/.test(txt)) return "comodidade";
+  if (/mesa|salao|familia|ambiente|presencial/.test(txt)) return "conforto";
+  return "curioso";
+}
+
+// ================================================================
+// WHATSAPP — FUNCAO DE DISPARO
+// [INTEGRACAO] Evolution API / Meta WhatsApp Cloud API
+// ================================================================
+async function enviarMensagemBoasVindas(cliente) {
+  const mensagem = `Ola, ${cliente.nome.split(" ")[0]}! pizza Seja bem-vindo(a) a lista especial da <img class="logo-img" src="assets/logo-barros.png" alt="Pizzaria Barros"><span style="display:none">Pizzaria Barros</span>. Agora voce recebera beneficios exclusivos, novidades e ofertas especiais. Obrigado por se cadastrar!`;
+
+  // [EVOLUTION API]
+  // const r = await fetch(`${CONFIG_WPP.evolutionUrl}/message/sendText/${CONFIG_WPP.instanceName}`, {
+  //   method: "POST",
+  //   headers: { "apikey": CONFIG_WPP.evolutionKey, "Content-Type": "application/json" },
+  //   body: JSON.stringify({
+  //     number: cliente.whatsapp.replace(/\D/g,""),
+  //     options: { delay: 1500, presence: "composing" },
+  //     textMessage: { text: mensagem }
+  //   })
+  // });
+
+  // [META CLOUD API]
+  // const r = await fetch(`https://graph.facebook.com/v18.0/${CONFIG_WPP.metaPhoneId}/messages`, {
+  //   method: "POST",
+  //   headers: { Authorization: `Bearer ${CONFIG_WPP.metaToken}`, "Content-Type": "application/json" },
+  //   body: JSON.stringify({
+  //     messaging_product: "whatsapp",
+  //     to: cliente.whatsapp.replace(/\D/g,""),
+  //     type: "text",
+  //     text: { body: mensagem }
+  //   })
+  // });
+
+  return { sucesso: false, metodo: "pendente_api", mensagem };
+}
+
+async function dispararWhatsAppIndividual(cliente) {
+  const fone = (cliente.whatsapp || "").replace(/\D/g,"");
+  const msg = encodeURIComponent(`Ola ${cliente.nome.split(" ")[0]}! Aqui e a Pizzaria Barros. Temos uma oferta especial para voce hoje!`);
+  window.open(`https://wa.me/55${fone}?text=${msg}`, "_blank");
+}
+
+// ================================================================
+// INICIALIZAR FIREBASE + LISTENERS
+// ================================================================
+async function inicializar() {
+  try {
+    const app = initializeApp(firebaseConfig);
+    ESTADO.db  = getFirestore(app);
+    atualizarStatusBanco("Conectando...", "amarela");
+
+    // Listener clientes
+    onSnapshot(
+      query(collection(ESTADO.db, "clientes"), orderBy("dataCadastro", "desc"), limit(500)),
+      (snap) => {
+        ESTADO.clientes = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+        renderizarTudo();
+        atualizarStatusBanco("Conectado (Firebase)", "verde");
+      },
+      (err) => {
+        console.error("Clientes:", err);
+        atualizarStatusBanco("Erro: " + err.message, "verm");
+      }
+    );
+
+    // Listener interesse anonimo
+    onSnapshot(
+      query(collection(ESTADO.db, "interesse_anonimo"), orderBy("dataISO", "desc"), limit(200)),
+      (snap) => {
+        ESTADO.anonimos = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+        renderizarTudo();
+      }
+    );
+
+    // Listener concorrentes
+    onSnapshot(collection(ESTADO.db, "concorrentes"), (snap) => {
+      ESTADO.concorrentes = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+      renderizarConcorrentes();
+    });
+
+    // Feed de eventos (anonimos mais recentes)
+    onSnapshot(
+      query(collection(ESTADO.db, "interesse_anonimo"), orderBy("dataISO", "desc"), limit(50)),
+      (snap) => {
+        ESTADO.feedEventos = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+        renderizarFeed();
+      }
+    );
+
+    // ============================================================
+    // NOVO V11 — Listeners adicionais (módulos vouchers/bairros/...)
+    // ============================================================
+    try {
+      onSnapshot(
+        query(collection(ESTADO.db, "vouchers"), orderBy("data_criacao", "desc"), limit(500)),
+        (snap) => {
+          ESTADO.vouchers = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+          renderizarVouchers();
+          renderizarSugestoesIA();
+        },
+        (err) => console.warn("[V11] vouchers:", err.message)
+      );
+    } catch (e) { console.warn("[V11] vouchers init:", e); }
+
+    try {
+      onSnapshot(collection(ESTADO.db, "bairros"), (snap) => {
+        ESTADO.bairros = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+        renderizarBairros();
+      },
+      (err) => console.warn("[V11] bairros:", err.message));
+    } catch (e) { console.warn("[V11] bairros init:", e); }
+
+    try {
+      onSnapshot(collection(ESTADO.db, "campanhas_horario"), (snap) => {
+        ESTADO.campanhasHorario = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+        renderizarCampanhasHorario();
+        renderizarSugestoesIA();
+      },
+      (err) => console.warn("[V11] campanhas_horario:", err.message));
+    } catch (e) { console.warn("[V11] campanhas_horario init:", e); }
+
+    try {
+      onSnapshot(
+        query(collection(ESTADO.db, "sugestoes_ia"), orderBy("dataISO", "desc"), limit(50)),
+        (snap) => {
+          ESTADO.sugestoesIA = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+          renderizarSugestoesIA();
+        },
+        (err) => console.warn("[V11] sugestoes_ia:", err.message)
+      );
+    } catch (e) { console.warn("[V11] sugestoes_ia init:", e); }
+
+    // ============================================================
+    // NOVO V12 — Listener leads do Facebook
+    // ============================================================
+    try {
+      onSnapshot(
+        query(collection(ESTADO.db, "leads_facebook"), orderBy("data_criacao", "desc"), limit(500)),
+        (snap) => {
+          ESTADO.leadsFacebook = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+          renderizarLeadsFacebook();
+        },
+        (err) => console.warn("[V12] leads_facebook:", err.message)
+      );
+    } catch (e) { console.warn("[V12] leads_facebook init:", e); }
+
+  } catch (err) {
+    console.error("Firebase init:", err);
+    atualizarStatusBanco("Erro Firebase: " + err.message, "verm");
+  }
+}
+
+function atualizarStatusBanco(msg, cor) {
+  const el = document.getElementById("status-banco");
+  if (!el) return;
+  const cores = { verde: "#3DBA6E", amarela: "#E8C23A", verm: "#E84040" };
+  el.textContent = msg;
+  el.style.color = cores[cor] || "#E8C23A";
+  const dot = document.getElementById("dot-banco");
+  if (dot) dot.style.background = cores[cor] || "#E8C23A";
+}
+
+// ================================================================
+// RENDER PRINCIPAL
+// ================================================================
+function renderizarTudo() {
+  renderizarOverview();
+  renderizarClientes();
+  renderizarCampanhas();
+  renderizarMapa();
+  renderizarFunil();
+  renderizarIA();
+}
+
+// ================================================================
+// OVERVIEW — KPIs
+// ================================================================
+function renderizarOverview() {
+  const c = ESTADO.clientes;
+  const a = ESTADO.anonimos;
+  const total     = c.length;
+  const novos     = c.filter(x => x.tipo === "novo").length;
+  const recorr    = c.filter(x => x.tipo === "recorrente").length;
+  const pendentes = c.filter(x => x.statusMensagem === "pendente").length;
+  const enviados  = c.filter(x => x.primeiraMensagemEnviada).length;
+
+  setText("kpi-total",     total);
+  setText("kpi-novos",     novos);
+  setText("kpi-recorr",    recorr);
+  setText("kpi-anonimos",  a.length);
+  setText("kpi-pendentes", pendentes);
+  setText("kpi-enviados",  enviados);
+
+  // Segmentos
+  const segs = { promocao: 0, comodidade: 0, conforto: 0, curioso: 0 };
+  c.forEach(x => { const s = x.segmento || "curioso"; segs[s] = (segs[s]||0) + 1; });
+  setText("seg-promo",     segs.promocao);
+  setText("seg-comod",     segs.comodidade);
+  setText("seg-confort",   segs.conforto);
+  setText("seg-curioso",   segs.curioso);
+
+  // Origens
+  const origens = {};
+  c.forEach(x => { const o = x.origem || "direto"; origens[o] = (origens[o]||0) + 1; });
+  const listaOrigens = document.getElementById("lista-origens");
+  if (listaOrigens) {
+    listaOrigens.innerHTML = Object.entries(origens)
+      .sort((a,b) => b[1]-a[1])
+      .map(([o,n]) => `
+        <div class="origem-row">
+          <span class="origem-label">${o}</span>
+          <span class="origem-count">${n}</span>
+          <div class="origem-bar">
+            <div style="width:${total?(n/total*100):0}%;height:100%;background:#C8860A;border-radius:2px;transition:width .5s"></div>
+          </div>
+        </div>
+      `).join("");
+  }
+}
+
+// ================================================================
+// CLIENTES
+// ================================================================
+function renderizarClientes() {
+  const lista = document.getElementById("lista-clientes");
+  if (!lista) return;
+
+  const filtro = document.getElementById("filtro-clientes")?.value || "todos";
+  let clientes = [...ESTADO.clientes];
+  if (filtro !== "todos") clientes = clientes.filter(c => (c.segmento||"curioso") === filtro || (c.tipo||"novo") === filtro);
+
+  lista.innerHTML = clientes.slice(0, 100).map(c => {
+    const seg     = c.segmento || "curioso";
+    const segCor  = { promocao: "#E8C23A", comodidade: "#25D366", conforto: "#C8860A", curioso: "#4DA6FF" };
+    const statusCor = { pendente: "#E8C23A", enviado: "#3DBA6E", erro: "#E84040" };
+    const st = c.statusMensagem || "pendente";
+    return `
+      <div class="cliente-card">
+        <div class="cliente-header">
+          <div>
+            <div class="cliente-nome">${c.nome || "—"}</div>
+            <div class="cliente-fone">${formatarFone(c.whatsapp)}</div>
+          </div>
+          <div class="cliente-badges">
+            <span class="badge" style="background:${segCor[seg]}22;color:${segCor[seg]};border:1px solid ${segCor[seg]}44">${seg}</span>
+            <span class="badge" style="background:${statusCor[st]}22;color:${statusCor[st]};border:1px solid ${statusCor[st]}44">${st}</span>
+          </div>
+        </div>
+        <div class="cliente-info">
+          <span>📍 ${c.origem || "direto"}</span>
+          <span>📅 ${c.data || "—"}</span>
+          <span>${c.tipo === "recorrente" ? "🔄 Recorrente" : "🆕 Novo"}</span>
+        </div>
+        <div class="cliente-acoes">
+          <button class="btn-sm btn-wpp" onclick="dispararWhatsAppIndividual(${JSON.stringify(c).replace(/"/g,"&quot;")})">
+            💬 WhatsApp
+          </button>
+          ${!c.primeiraMensagemEnviada
+            ? `<button class="btn-sm btn-disparar" onclick="dispararBoasVindas('${c.id}','${c.nome}','${c.whatsapp}')">🚀 Disparar boas-vindas</button>`
+            : `<span class="badge" style="background:#3DBA6E22;color:#3DBA6E">✓ Mensagem enviada</span>`
+          }
+        </div>
+      </div>
+    `;
+  }).join("") || "<div class='vazio'>Nenhum cliente encontrado.</div>";
+}
+
+window.dispararBoasVindas = async function(id, nome, whatsapp) {
+  const cliente = { nome, whatsapp };
+  const r = await enviarMensagemBoasVindas(cliente);
+  // Atualizar status no Firebase
+  if (ESTADO.db) {
+    // [FIREBASE] await updateDoc(doc(ESTADO.db, "clientes", id), {
+    //   primeiraMensagemEnviada: r.sucesso,
+    //   statusMensagem: r.sucesso ? "enviado" : "pendente_api",
+    // });
+  }
+  // Abrir WhatsApp diretamente enquanto nao tem API
+  const fone = whatsapp.replace(/\D/g,"");
+  const msg  = encodeURIComponent(r.mensagem);
+  window.open(`https://wa.me/55${fone}?text=${msg}`, "_blank");
+};
+
+window.dispararWhatsAppIndividual = dispararWhatsAppIndividual;
+
+// ================================================================
+// CAMPANHAS / GRUPOS DE SEGMENTO
+// ================================================================
+function renderizarCampanhas() {
+  const container = document.getElementById("campanhas-grupos");
+  if (!container) return;
+
+  const grupos = [
+    { key: "promocao",    label: "Promocao",    icon: "🎯", cor: "#E8C23A" },
+    { key: "comodidade",  label: "Comodidade",  icon: "🛵", cor: "#25D366" },
+    { key: "conforto",    label: "Conforto",    icon: "🪑", cor: "#C8860A" },
+    { key: "curioso",     label: "Curiosos",    icon: "👁️", cor: "#4DA6FF" },
+    { key: "novo",        label: "Novos",       icon: "🆕", cor: "#A855F7" },
+    { key: "recorrente",  label: "Recorrentes", icon: "🔄", cor: "#3DBA6E" },
+  ];
+
+  container.innerHTML = grupos.map(g => {
+    const membros = ESTADO.clientes.filter(c =>
+      g.key === "novo" || g.key === "recorrente"
+        ? (c.tipo || "novo") === g.key
+        : (c.segmento || "curioso") === g.key
+    );
+    return `
+      <div class="campanha-card" style="border-left:3px solid ${g.cor}">
+        <div class="campanha-header">
+          <div>
+            <span style="font-size:20px">${g.icon}</span>
+            <span class="campanha-nome">${g.label}</span>
+          </div>
+          <span class="campanha-count" style="color:${g.cor}">${membros.length}</span>
+        </div>
+        <div class="campanha-lista">
+          ${membros.slice(0,3).map(c => `<div class="campanha-membro">${c.nome || "—"}</div>`).join("")}
+          ${membros.length > 3 ? `<div class="campanha-mais">+${membros.length-3} mais</div>` : ""}
+        </div>
+        <div class="campanha-acoes">
+          <button class="btn-sm" onclick="prepararCampanha('${g.key}','${g.label}')">
+            📋 Preparar campanha
+          </button>
+          <button class="btn-sm btn-disparar" onclick="dispararCampanhaGrupo('${g.key}')">
+            🚀 Disparar grupo
+          </button>
+        </div>
+      </div>
+    `;
+  }).join("");
+}
+
+window.prepararCampanha = function(segmento, label) {
+  const membros = ESTADO.clientes.filter(c =>
+    segmento === "novo" || segmento === "recorrente"
+      ? (c.tipo || "novo") === segmento
+      : (c.segmento || "curioso") === segmento
+  );
+  alert(`Campanha "${label}" preparada para ${membros.length} clientes.
+
+[Integracao WhatsApp API necessaria para disparo automatico]
+
+Fones: ${membros.map(c=>c.whatsapp).filter(Boolean).slice(0,5).join(", ")}...`);
+};
+
+window.dispararCampanhaGrupo = function(segmento) {
+  const membros = ESTADO.clientes.filter(c =>
+    segmento === "novo" || segmento === "recorrente"
+      ? (c.tipo || "novo") === segmento
+      : (c.segmento || "curioso") === segmento
+  );
+  if (!membros.length) { alert("Nenhum cliente neste grupo."); return; }
+  const msg = encodeURIComponent("Ola! Aqui e a Pizzaria Barros com uma oferta especial para voce!");
+  window.open(`https://wa.me/55${membros[0].whatsapp?.replace(/\D/g,"")}?text=${msg}`, "_blank");
+};
+
+// ================================================================
+// LINKS RASTREAVEIS
+// ================================================================
+const BASE_URL = "https://mellow-tarsier-298caf.netlify.app";
+
+const CANAIS_LINK = [
+  { id: "whatsapp",    label: "WhatsApp",          icon: "💬", cor: "#25D366" },
+  { id: "instagram",   label: "Instagram Bio",     icon: "📷", cor: "#C13584" },
+  { id: "ifood",       label: "iFood",             icon: "🍽️", cor: "#EA1D2C" },
+  { id: "qr-mesa",     label: "QR Mesa",           icon: "🪑", cor: "#C8860A" },
+  { id: "qr-caixa",    label: "QR Caixa",          icon: "💳", cor: "#C8860A" },
+  { id: "embalagem",   label: "Embalagem/Caixa",   icon: "📦", cor: "#5C2D0A" },
+];
+
+function gerarLink(canal, campanha) {
+  return `${BASE_URL}/?origem=${canal}&campanha=${encodeURIComponent(campanha)}`;
+}
+
+window.gerarTodosLinks = function() {
+  const campanha = document.getElementById("input-campanha")?.value || "geral";
+  const container = document.getElementById("links-gerados");
+  if (!container) return;
+
+  container.innerHTML = CANAIS_LINK.map(c => {
+    const url = gerarLink(c.id, campanha);
+    return `
+      <div class="link-card" style="border-left:3px solid ${c.cor}">
+        <div class="link-header">
+          <span>${c.icon} <strong>${c.label}</strong></span>
+          <button class="btn-sm" onclick="copiarTexto('${url}', this)">Copiar</button>
+        </div>
+        <div class="link-url">${url}</div>
+        <div class="link-qr" id="qr-${c.id}">
+          <a href="https://api.qrserver.com/v1/create-qr-code/?size=120x120&data=${encodeURIComponent(url)}" target="_blank">
+            <img src="https://api.qrserver.com/v1/create-qr-code/?size=120x120&data=${encodeURIComponent(url)}" width="80" height="80" alt="QR Code">
+          </a>
+          <span style="font-size:10px;color:#7A5C3A">Clique para ampliar</span>
+        </div>
+      </div>
+    `;
+  }).join("");
+};
+
+window.copiarTexto = function(texto, btn) {
+  navigator.clipboard?.writeText(texto);
+  const orig = btn.textContent;
+  btn.textContent = "Copiado!";
+  btn.style.color = "#3DBA6E";
+  setTimeout(() => { btn.textContent = orig; btn.style.color = ""; }, 1500);
+};
+
+// ================================================================
+// MAPA SVG
+// ================================================================
+const BOUNDS = { minLat: -8.315, maxLat: -8.245, minLng: -36.005, maxLng: -35.940 };
+
+function toXY(lat, lng, W, H) {
+  return {
+    x: ((lng - BOUNDS.minLng) / (BOUNDS.maxLng - BOUNDS.minLng)) * W,
+    y: ((BOUNDS.maxLat - lat) / (BOUNDS.maxLat - BOUNDS.minLat)) * H,
+  };
+}
+
+function kmpx(km, W) {
+  return (km / (111.32 * Math.cos(-8.28 * Math.PI / 180)) / (BOUNDS.maxLng - BOUNDS.minLng)) * W;
+}
+
+function renderizarMapa() {
+  const svg = document.getElementById("mapa-svg");
+  if (!svg) return;
+
+  const W = svg.viewBox.baseVal.width  || 600;
+  const H = svg.viewBox.baseVal.height || 420;
+
+  // Limpar pontos anteriores (manter estrutura base)
+  document.querySelectorAll(".ponto-cliente,.ponto-anonimo,.ponto-concorrente").forEach(e => e.remove());
+
+  const g = document.getElementById("g-pontos");
+  if (!g) return;
+
+  // Clientes identificados
+  ESTADO.clientes.forEach(c => {
+    if (!c.gpsLat || !c.gpsLng) return;
+    const p = toXY(c.gpsLat, c.gpsLng, W, H);
+    const { zona } = calcularUnidade(c.gpsLat, c.gpsLng);
+    const cores = { verde: "#3DBA6E", amarela: "#E8C23A", vermelha: "#E84040" };
+    const circle = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+    circle.setAttribute("cx", p.x); circle.setAttribute("cy", p.y);
+    circle.setAttribute("r", "5"); circle.setAttribute("fill", cores[zona] || "#3DBA6E");
+    circle.setAttribute("stroke", "#0F0C14"); circle.setAttribute("stroke-width", "0.8");
+    circle.setAttribute("class", "ponto-cliente");
+    circle.setAttribute("title", c.nome);
+    g.appendChild(circle);
+  });
+
+  // Anonimos
+  ESTADO.anonimos.forEach(a => {
+    if (!a.gpsLat || !a.gpsLng) return;
+    const p = toXY(a.gpsLat, a.gpsLng, W, H);
+    const circle = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+    circle.setAttribute("cx", p.x); circle.setAttribute("cy", p.y);
+    circle.setAttribute("r", "3.5"); circle.setAttribute("fill", "#4DA6FF");
+    circle.setAttribute("opacity", "0.45");
+    circle.setAttribute("class", "ponto-anonimo");
+    g.appendChild(circle);
+  });
+
+  // Concorrentes
+  ESTADO.concorrentes.forEach(conc => {
+    if (!conc.lat || !conc.lng) return;
+    const p = toXY(conc.lat, conc.lng, W, H);
+    const el = document.createElementNS("http://www.w3.org/2000/svg", "text");
+    el.setAttribute("x", p.x); el.setAttribute("y", p.y + 5);
+    el.setAttribute("text-anchor", "middle"); el.setAttribute("font-size", "16");
+    el.setAttribute("class", "ponto-concorrente");
+    el.textContent = "◆";
+    el.style.fill = "#E84040";
+    g.appendChild(el);
+  });
+
+  // Contadores
+  setText("mapa-count-ident",  ESTADO.clientes.filter(c => c.gpsLat).length);
+  setText("mapa-count-anon",   ESTADO.anonimos.filter(a => a.gpsLat).length);
+  setText("mapa-count-conc",   ESTADO.concorrentes.length);
+}
+
+// ================================================================
+// FUNIL
+// ================================================================
+function renderizarFunil() {
+  const c = ESTADO.clientes;
+  const a = ESTADO.anonimos;
+  const etapas = [
+    { label: "Visualizaram",    v: a.filter(x => x.tipoEvento === "visualizou").length + c.length, cor: "#4DA6FF" },
+    { label: "Clicaram",        v: a.filter(x => x.tipoEvento === "clicou" || x.tipoEvento === "cadastro").length + c.length, cor: "#E8C23A" },
+    { label: "Cadastraram",     v: c.length, cor: "#C8860A" },
+    { label: "Msg recebida",    v: c.filter(x => x.primeiraMensagemEnviada).length, cor: "#3DBA6E" },
+  ];
+  const max = etapas[0].v || 1;
+  const container = document.getElementById("funil-etapas");
+  if (!container) return;
+  container.innerHTML = etapas.map((e, i) => `
+    <div class="funil-etapa">
+      <div class="funil-label">${e.label}</div>
+      <div class="funil-barra-wrap">
+        <div class="funil-barra" style="width:${(e.v/max)*100}%;background:${e.cor}"></div>
+      </div>
+      <div class="funil-num" style="color:${e.cor}">${e.v}</div>
+    </div>
+  `).join("");
+}
+
+// ================================================================
+// CONCORRENTES
+// ================================================================
+function renderizarConcorrentes() {
+  const lista = document.getElementById("lista-concorrentes");
+  if (!lista) return;
+
+  const concs = ESTADO.concorrentes;
+  if (!concs.length) {
+    lista.innerHTML = "<div class='vazio'>Nenhum concorrente cadastrado.</div>";
+    return;
+  }
+
+  lista.innerHTML = concs.map(c => `
+    <div class="concorrente-card">
+      <div class="conc-header">
+        <div>
+          <div class="conc-nome">${c.nome || "—"}</div>
+          <div class="conc-bairro">📍 ${c.bairro || "—"}</div>
+        </div>
+        <button class="btn-sm btn-danger" onclick="excluirConcorrente('${c.id}')">Remover</button>
+      </div>
+      <div class="conc-grid">
+        <div><span class="conc-label">Canal forte</span><span>${c.canalForte || "—"}</span></div>
+        <div><span class="conc-label">Movimento</span><span>${c.movimento || "—"}</span></div>
+        <div><span class="conc-label">Preco</span><span>${c.preco || "—"}</span></div>
+        <div><span class="conc-label">Acao</span><span>${c.acaoObservada || "—"}</span></div>
+      </div>
+      ${c.fonte ? `<div class="conc-fonte">Fonte: ${c.fonte} · ${c.dataHora || ""}</div>` : ""}
+    </div>
+  `).join("");
+
+  // Ranking / IA dos concorrentes
+  const ranking = document.getElementById("ranking-concorrentes");
+  if (ranking && concs.length) {
+    const lider = concs[0];
+    ranking.innerHTML = `
+      <div class="ia-insight">
+        <div class="ia-icone">🧠</div>
+        <div>
+          <strong>Lider observado:</strong> ${lider.nome}<br>
+          <strong>Canal dominante:</strong> ${lider.canalForte || "—"}<br>
+          <strong>Acao recente:</strong> ${lider.acaoObservada || "—"}<br>
+          <strong>Recomendacao:</strong> Acompanhe o preco e as promocoes deste concorrente semanalmente.
+        </div>
+      </div>
+    `;
+  }
+}
+
+window.adicionarConcorrente = async function() {
+  const nome   = document.getElementById("conc-nome")?.value?.trim();
+  const bairro = document.getElementById("conc-bairro")?.value?.trim();
+  const canal  = document.getElementById("conc-canal")?.value?.trim();
+  const mov    = document.getElementById("conc-movimento")?.value?.trim();
+  const preco  = document.getElementById("conc-preco")?.value?.trim();
+  const acao   = document.getElementById("conc-acao")?.value?.trim();
+  const fonte  = document.getElementById("conc-fonte")?.value?.trim();
+
+  if (!nome || !bairro) { alert("Nome e bairro sao obrigatorios."); return; }
+
+  if (!ESTADO.db) { alert("Firebase nao conectado."); return; }
+
+  await addDoc(collection(ESTADO.db, "concorrentes"), {
+    nome, bairro, canalForte: canal, movimento: mov,
+    preco, acaoObservada: acao, fonte,
+    dataHora: new Date().toLocaleString("pt-BR"),
+    lat: null, lng: null,
+  });
+
+  ["conc-nome","conc-bairro","conc-canal","conc-movimento","conc-preco","conc-acao","conc-fonte"]
+    .forEach(id => { const el = document.getElementById(id); if(el) el.value = ""; });
+};
+
+window.excluirConcorrente = async function(id) {
+  if (!confirm("Remover este concorrente?")) return;
+  if (ESTADO.db) await deleteDoc(doc(ESTADO.db, "concorrentes", id));
+};
+
+// ================================================================
+// IA LOCAL
+// ================================================================
+function renderizarIA() {
+  const container = document.getElementById("ia-insights");
+  if (!container) return;
+
+  const c = ESTADO.clientes;
+  const insights = [];
+
+  // Segmento dominante
+  const segs = {};
+  c.forEach(x => { const s = x.segmento || "curioso"; segs[s] = (segs[s]||0)+1; });
+  const segDom = Object.entries(segs).sort((a,b)=>b[1]-a[1])[0];
+  if (segDom) insights.push(`O segmento dominante e <strong>${segDom[0]}</strong> com ${segDom[1]} clientes. Crie uma campanha direcionada para este grupo.`);
+
+  // Origem mais forte
+  const ors = {};
+  c.forEach(x => { const o = x.origem || "direto"; ors[o] = (ors[o]||0)+1; });
+  const orDom = Object.entries(ors).sort((a,b)=>b[1]-a[1])[0];
+  if (orDom) insights.push(`O canal com mais captacao e <strong>${orDom[0]}</strong> com ${orDom[1]} clientes. Invista mais neste canal.`);
+
+  // Pendentes de mensagem
+  const pend = c.filter(x => !x.primeiraMensagemEnviada).length;
+  if (pend > 0) insights.push(`<strong>${pend} clientes</strong> ainda nao receberam a mensagem de boas-vindas. Conecte a WhatsApp API para disparar automaticamente.`);
+
+  // Sem GPS
+  const semGps = c.filter(x => !x.gpsLat).length;
+  if (semGps > 3) insights.push(`<strong>${semGps} clientes</strong> sem localizacao GPS. Considere oferecer beneficio em troca de localizacao.`);
+
+  container.innerHTML = insights.map(i => `
+    <div class="ia-card">
+      <div class="ia-icone">🧠</div>
+      <div class="ia-texto">${i}</div>
+    </div>
+  `).join("") || "<div class='vazio'>Aguardando dados suficientes para gerar insights.</div>";
+}
+
+// ================================================================
+// FEED AO VIVO
+// ================================================================
+function renderizarFeed() {
+  const lista = document.getElementById("feed-lista");
+  if (!lista) return;
+  const eventos = [...ESTADO.feedEventos].slice(0, 30);
+  lista.innerHTML = eventos.map(e => `
+    <div class="feed-item">
+      <div class="feed-icone">${e.tipoEvento === "cadastro" ? "🆕" : "👁️"}</div>
+      <div class="feed-info">
+        <div>${e.tipoEvento || "acesso"} via <strong>${e.origem || "—"}</strong></div>
+        <div class="feed-ts">${e.dataISO ? new Date(e.dataISO).toLocaleTimeString("pt-BR") : "—"} · ${e.campanha || ""}</div>
+      </div>
+    </div>
+  `).join("") || "<div class='vazio'>Aguardando eventos...</div>";
+}
+
+// ================================================================
+// EXPORTAR CLIENTES
+// ================================================================
+window.exportarCSV = function() {
+  const c = ESTADO.clientes;
+  if (!c.length) { alert("Nenhum cliente para exportar."); return; }
+  const header = "Nome,WhatsApp,Origem,Campanha,Segmento,Tipo,Data,Hora\n";
+  const rows   = c.map(x =>
+    `"${x.nome||""}","${x.whatsapp||""}","${x.origem||""}","${x.campanha||""}","${x.segmento||""}","${x.tipo||""}","${x.data||""}","${x.hora||""}"`
+  ).join("\n");
+  const blob = new Blob([header+rows], { type: "text/csv;charset=utf-8;" });
+  const url  = URL.createObjectURL(blob);
+  const a    = document.createElement("a");
+  a.href = url; a.download = `barros-clientes-${new Date().toISOString().slice(0,10)}.csv`;
+  a.click();
+};
+
+// ================================================================
+// MENSAGENS PRONTAS — gera mensagem + link rastreavel para WhatsApp
+// (modulo isolado: nao altera cadastro, mapa, feed, funil)
+// ================================================================
+function montarLinkRastreavel(origem, campanha) {
+  const o = (origem   || "whatsapp").trim() || "whatsapp";
+  const c = (campanha || "geral").trim()    || "geral";
+  return `${BASE_URL}/?origem=${encodeURIComponent(o)}&campanha=${encodeURIComponent(c)}`;
+}
+
+function montarMensagemFinal(texto, link) {
+  const t = (texto || "").trim();
+  if (!t) return link;
+  return `${t}\n\n${link}`;
+}
+
+window.mpAtualizarPreview = function() {
+  const origem    = document.getElementById("mp-origem")?.value    || "";
+  const campanha  = document.getElementById("mp-campanha")?.value  || "";
+  const texto     = document.getElementById("mp-texto")?.value     || "";
+  const link      = montarLinkRastreavel(origem, campanha);
+  const mensagem  = montarMensagemFinal(texto, link);
+  const elLink    = document.getElementById("mp-link-preview");
+  const elMsg     = document.getElementById("mp-mensagem-preview");
+  if (elLink) elLink.textContent = link;
+  if (elMsg)  elMsg.textContent  = mensagem;
+};
+
+function mpFlash(elBtn, msgOk) {
+  if (!elBtn) return;
+  const orig = elBtn.dataset.label || elBtn.textContent;
+  elBtn.dataset.label = orig;
+  elBtn.textContent = msgOk;
+  elBtn.classList.add("mp-ok");
+  setTimeout(() => {
+    elBtn.textContent = elBtn.dataset.label;
+    elBtn.classList.remove("mp-ok");
+  }, 1600);
+}
+
+async function mpRegistrarAcaoFeed(payload) {
+  if (!ESTADO.db) return;
+  try {
+    await addDoc(collection(ESTADO.db, "interesse_anonimo"), payload);
+  } catch (e) {
+    console.warn("[BARROS INTEL] Falha ao registrar acao no feed:", e);
+  }
+}
+
+window.mpCopiarMensagem = async function() {
+  const origem   = document.getElementById("mp-origem")?.value?.trim()   || "whatsapp";
+  const campanha = document.getElementById("mp-campanha")?.value?.trim() || "geral";
+  const texto    = document.getElementById("mp-texto")?.value?.trim()    || "";
+  const link     = montarLinkRastreavel(origem, campanha);
+  const mensagem = montarMensagemFinal(texto, link);
+
+  let copiado = false;
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(mensagem);
+      copiado = true;
+    }
+  } catch (e) { /* fallback abaixo */ }
+
+  if (!copiado) {
+    const ta = document.createElement("textarea");
+    ta.value = mensagem;
+    ta.style.position = "fixed"; ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand("copy"); copiado = true; } catch (e) {}
+    document.body.removeChild(ta);
+  }
+
+  mpFlash(document.getElementById("mp-btn-copiar"), copiado ? "✓ Copiado!" : "Copie manualmente");
+
+  mpRegistrarAcaoFeed({
+    tipoEvento: "campanha_mensagem_gerada",
+    acao: "copiar",
+    origem, campanha,
+    mensagemGerada: mensagem,
+    linkGerado: link,
+    dataISO: new Date().toISOString(),
+    dataCadastro: serverTimestamp(),
+  });
+};
+
+window.mpAbrirWhatsApp = function() {
+  const origem   = document.getElementById("mp-origem")?.value?.trim()   || "whatsapp";
+  const campanha = document.getElementById("mp-campanha")?.value?.trim() || "geral";
+  const texto    = document.getElementById("mp-texto")?.value?.trim()    || "";
+  const link     = montarLinkRastreavel(origem, campanha);
+  const mensagem = montarMensagemFinal(texto, link);
+  const url      = `https://wa.me/?text=${encodeURIComponent(mensagem)}`;
+
+  window.open(url, "_blank");
+  mpFlash(document.getElementById("mp-btn-abrir"), "✓ WhatsApp aberto");
+
+  mpRegistrarAcaoFeed({
+    tipoEvento: "campanha_mensagem_gerada",
+    acao: "abrir_whatsapp",
+    origem, campanha,
+    mensagemGerada: mensagem,
+    linkGerado: link,
+    dataISO: new Date().toISOString(),
+    dataCadastro: serverTimestamp(),
+  });
+};
+
+// ================================================================
+// AUTENTICACAO (V14 — multi-perfil)
+// ================================================================
+// Senha master de fallback (super_admin sempre acessa, mesmo se Firebase cair)
+const SENHA_MASTER = "barros2025";
+
+// SHA-256 hash usando Web Crypto (nativo)
+async function v14HashSenha(senha) {
+  const encoder = new TextEncoder();
+  const data = encoder.encode((senha || "").trim());
+  const hashBuffer = await crypto.subtle.digest("SHA-256", data);
+  const hashArray = Array.from(new Uint8Array(hashBuffer));
+  return hashArray.map(b => b.toString(16).padStart(2, "0")).join("");
+}
+
+window.tentarLogin = async function() {
+  const usuario = (document.getElementById("usuario-input")?.value || "").trim().toLowerCase();
+  const senha   = (document.getElementById("senha-input")?.value   || "").trim();
+  const erro = document.getElementById("login-erro");
+  if (erro) erro.textContent = "";
+
+  if (!senha) {
+    if (erro) erro.textContent = "Informe a senha.";
+    return;
+  }
+
+  // === 1. Master de emergência (usuário vazio + senha master) ===
+  if (!usuario && senha.toLowerCase() === SENHA_MASTER.toLowerCase()) {
+    return v14LoginConcluido({
+      usuario: "master",
+      nome: "Super Admin (Master)",
+      perfil: "super",
+      master: true,
+    });
+  }
+
+  // === 2. Tentar Firebase (busca em coleção 'usuarios') ===
+  if (usuario) {
+    try {
+      // Inicializar Firebase mínimo só pro login (caso ainda não tenha inicializado)
+      if (!ESTADO.db) {
+        const { initializeApp } = await import("https://www.gstatic.com/firebasejs/10.7.1/firebase-app.js");
+        const { getFirestore } = await import("https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js");
+        const app = initializeApp(firebaseConfig);
+        ESTADO.db = getFirestore(app);
+      }
+      const { collection, query, where, getDocs } =
+        await import("https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js");
+
+      const q = query(
+        collection(ESTADO.db, "usuarios"),
+        where("usuario", "==", usuario)
+      );
+      const snap = await getDocs(q);
+
+      if (snap.empty) {
+        if (erro) erro.textContent = "Usuário ou senha inválidos.";
+        return;
+      }
+
+      const doc = snap.docs[0];
+      const u = doc.data();
+
+      if (u.ativo === false) {
+        if (erro) erro.textContent = "Usuário desativado. Procure o administrador.";
+        return;
+      }
+
+      const hash = await v14HashSenha(senha);
+      if (u.senhaHash !== hash) {
+        if (erro) erro.textContent = "Usuário ou senha inválidos.";
+        return;
+      }
+
+      return v14LoginConcluido({
+        usuarioId: doc.id,
+        usuario: u.usuario,
+        nome: u.nome || u.usuario,
+        perfil: u.perfil || "operador",
+      });
+
+    } catch (e) {
+      console.error("[V14] login Firebase:", e);
+      if (erro) erro.textContent = "Erro ao validar. Tente novamente.";
+      return;
+    }
+  }
+
+  if (erro) erro.textContent = "Usuário ou senha inválidos.";
+};
+
+async function v14LoginConcluido(sessao) {
+  // Persistir sessão
+  ESTADO.autenticado = true;
+  ESTADO.sessao = sessao;
+  localStorage.setItem("barros_auth", "ok");
+  localStorage.setItem("barros_sessao", JSON.stringify(sessao));
+
+  // Registrar auditoria
+  v14Auditar("login_efetuado", { sucesso: true });
+
+  // Roteamento por perfil
+  if (sessao.perfil === "operador") {
+    // Operador vai pra tela própria minimalista
+    document.getElementById("tela-login").style.display = "none";
+    document.getElementById("tela-operador").style.display = "flex";
+    inicializar();
+    setTimeout(() => v14InicializarTelaOperador(), 500);
+  } else {
+    // Super admin e gerente — painel completo, com restrições por perfil
+    document.getElementById("tela-login").style.display = "none";
+    document.getElementById("tela-adm").style.display = "flex";
+    inicializar();
+    setTimeout(() => {
+      v14AplicarPermissoes();
+      // Mapa real é a aba inicial
+      mudarAba("mapa-real");
+      // Atualizar info do usuário no header
+      v14AtualizarHeaderUsuario();
+    }, 200);
+  }
+}
+
+window.sairAdm = function() {
+  v14Auditar("logout", {});
+  localStorage.removeItem("barros_auth");
+  localStorage.removeItem("barros_sessao");
+  location.reload();
+};
+
+// Enter no campo senha
+window.addEventListener("keydown", e => {
+  if (e.key === "Enter" && !ESTADO.autenticado) window.tentarLogin();
+});
+
+// ================================================================
+// UTILITARIOS
+// ================================================================
+function setText(id, val) {
+  const el = document.getElementById(id);
+  if (el) el.textContent = val;
+}
+
+function formatarFone(fone) {
+  if (!fone) return "—";
+  const f = fone.replace(/\D/g,"");
+  if (f.length === 11) return `(${f.slice(0,2)}) ${f.slice(2,3)} ${f.slice(3,7)}-${f.slice(7)}`;
+  if (f.length === 10) return `(${f.slice(0,2)}) ${f.slice(2,6)}-${f.slice(6)}`;
+  return fone;
+}
+
+window.mudarAba = function(aba) {
+  ESTADO.abaAdmin = aba;
+  document.querySelectorAll(".aba-conteudo").forEach(el => el.style.display = "none");
+  document.querySelectorAll(".nav-btn").forEach(el => el.classList.remove("ativo"));
+  const conteudo = document.getElementById(`aba-${aba}`);
+  if (conteudo) conteudo.style.display = "block";
+  const btn = document.querySelector(`[onclick="mudarAba('${aba}')"]`);
+  if (btn) btn.classList.add("ativo");
+};
+
+window.filtrarClientes = function() { renderizarClientes(); };
+
+// Verificar acesso salvo neste dispositivo (V14 — restaura sessão por perfil)
+window.addEventListener("DOMContentLoaded", () => {
+  if (localStorage.getItem("barros_auth") === "ok") {
+    let sessao = null;
+    try { sessao = JSON.parse(localStorage.getItem("barros_sessao") || "null"); } catch (e) {}
+
+    // Sessão antiga (sem perfil) → tratar como super
+    if (!sessao) sessao = { usuario: "master", nome: "Super Admin", perfil: "super", master: true };
+
+    ESTADO.autenticado = true;
+    ESTADO.sessao = sessao;
+
+    if (sessao.perfil === "operador") {
+      document.getElementById("tela-login").style.display = "none";
+      document.getElementById("tela-operador").style.display = "flex";
+      inicializar();
+      setTimeout(() => v14InicializarTelaOperador(), 500);
+    } else {
+      document.getElementById("tela-login").style.display = "none";
+      document.getElementById("tela-adm").style.display   = "flex";
+      inicializar();
+      setTimeout(() => {
+        v14AplicarPermissoes();
+        mudarAba("mapa-real");
+        v14AtualizarHeaderUsuario();
+      }, 200);
+    }
+  }
+});
+
+// ================================================================
+// ================================================================
+// V11 — MÓDULOS ADICIONAIS (vouchers, bairros, campanhas, IA)
+// MÓDULO ISOLADO: não altera nada acima.
+// ================================================================
+// ================================================================
+
+// Dias válidos para uso de voucher: seg, ter, qua
+const V11_DIAS_VALIDOS = [1, 2, 3];
+
+function v11DiaLabel(d) {
+  return ["Dom","Seg","Ter","Qua","Qui","Sex","Sab"][d] || "—";
+}
+
+function v11ParseHHMM(str) {
+  if (!str || typeof str !== "string") return null;
+  const m = str.match(/^(\d{1,2}):(\d{2})$/);
+  if (!m) return null;
+  return parseInt(m[1],10)*60 + parseInt(m[2],10);
+}
+
+function v11FormatarFone(fone) {
+  if (!fone) return "—";
+  const f = (fone+"").replace(/\D/g,"");
+  if (f.length === 11) return `(${f.slice(0,2)}) ${f.slice(2,3)} ${f.slice(3,7)}-${f.slice(7)}`;
+  if (f.length === 10) return `(${f.slice(0,2)}) ${f.slice(2,6)}-${f.slice(6)}`;
+  return fone;
+}
+
+function v11Status(voucher) {
+  if (!voucher) return "—";
+  // status no banco prevalece, mas verificar expiração
+  if (voucher.status === "USADO" || voucher.status === "CANCELADO") return voucher.status;
+  if (voucher.data_expiracao) {
+    const exp = new Date(voucher.data_expiracao);
+    if (exp < new Date()) return "EXPIRADO";
+  }
+  return voucher.status || "ATIVO";
+}
+
+function v11CorStatus(s) {
+  return ({
+    ATIVO:      "#3DBA6E",
+    DISPONIVEL: "#4DA6FF",
+    USADO:      "#C8860A",
+    EXPIRADO:   "#E84040",
+    CANCELADO:  "#6B5A3E",
+  })[s] || "#E8C23A";
+}
+
+// ================================================================
+// VOUCHERS — RENDER
+// ================================================================
+function renderizarVouchers() {
+  const lista   = document.getElementById("v11-voucher-lista");
+  const total   = document.getElementById("v11-kpi-vouchers-total");
+  const ativos  = document.getElementById("v11-kpi-vouchers-ativos");
+  const usados  = document.getElementById("v11-kpi-vouchers-usados");
+  const expirad = document.getElementById("v11-kpi-vouchers-expirados");
+
+  const v = ESTADO.vouchers || [];
+  if (total)   total.textContent   = v.length;
+  if (ativos)  ativos.textContent  = v.filter(x => v11Status(x) === "ATIVO").length;
+  if (usados)  usados.textContent  = v.filter(x => v11Status(x) === "USADO").length;
+  if (expirad) expirad.textContent = v.filter(x => v11Status(x) === "EXPIRADO").length;
+
+  if (!lista) return;
+  if (!v.length) {
+    lista.innerHTML = "<div class='vazio'>Nenhum voucher emitido ainda.</div>";
+    return;
+  }
+
+  lista.innerHTML = v.slice(0, 80).map(x => {
+    const st  = v11Status(x);
+    const cor = v11CorStatus(st);
+    const exp = x.data_expiracao ? new Date(x.data_expiracao).toLocaleDateString("pt-BR") : "—";
+    const cri = x.data_criacao   ? new Date(x.data_criacao).toLocaleString("pt-BR")     : "—";
+    return `
+      <div class="cliente-card">
+        <div class="cliente-header">
+          <div>
+            <div class="cliente-nome">${x.nome || "—"}</div>
+            <div class="cliente-fone">${v11FormatarFone(x.telefone)}</div>
+          </div>
+          <div class="cliente-badges">
+            <span class="badge" style="background:${cor}22;color:${cor};border:1px solid ${cor}44">${st}</span>
+            <span class="badge" style="background:#0F0C14;color:var(--muted);border:1px solid var(--border)">${x.tipo || "—"}</span>
+          </div>
+        </div>
+        <div style="font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--accent);margin-bottom:6px">${x.codigo_voucher || "—"}</div>
+        <div style="font-size:12px;color:var(--text);margin-bottom:6px"><strong>${x.oferta || "—"}</strong></div>
+        <div class="cliente-info">
+          <span>📂 ${x.categoriaTitulo || x.categoria || "—"}</span>
+          <span>🎯 ${x.campanha || "—"}</span>
+          <span>📅 Criado: ${cri}</span>
+          <span>⏱ Expira: ${exp}</span>
+        </div>
+      </div>
+    `;
+  }).join("");
+}
+
+// ================================================================
+// VALIDAR VOUCHER — busca por telefone, nome, código
+// ================================================================
+window.v11BuscarVoucher = function() {
+  const termoEl = document.getElementById("v11-validar-busca");
+  const termo = (termoEl?.value || "").trim().toLowerCase();
+  const out   = document.getElementById("v11-validar-resultado");
+  if (!out) return;
+  if (!termo) {
+    out.innerHTML = "<div class='vazio'>Digite telefone, nome ou código.</div>";
+    return;
+  }
+
+  const r = (ESTADO.vouchers || []).filter(v => {
+    const tel  = (v.telefone || "").toLowerCase();
+    const nome = (v.nome || "").toLowerCase();
+    const cod  = (v.codigo_voucher || "").toLowerCase();
+    return tel.includes(termo) || nome.includes(termo) || cod.includes(termo);
+  });
+  ESTADO.voucherBuscaResultado = r;
+
+  if (!r.length) {
+    out.innerHTML = "<div class='vazio'>Nenhum voucher encontrado.</div>";
+    return;
+  }
+
+  out.innerHTML = r.slice(0, 30).map(v => {
+    const st  = v11Status(v);
+    const cor = v11CorStatus(st);
+    const cri = v.data_criacao ? new Date(v.data_criacao).toLocaleString("pt-BR") : "—";
+    const exp = v.data_expiracao ? new Date(v.data_expiracao).toLocaleDateString("pt-BR") : "—";
+
+    // Verificar se o dia atual permite uso (seg, ter, qua)
+    const hoje = new Date().getDay();
+    const diaOk = V11_DIAS_VALIDOS.includes(hoje);
+    const podeValidar = (st === "ATIVO" || st === "DISPONIVEL") && diaOk;
+
+    return `
+      <div class="cliente-card" style="border-left:3px solid ${cor}">
+        <div class="cliente-header">
+          <div>
+            <div class="cliente-nome">${v.nome || "—"}</div>
+            <div class="cliente-fone">${v11FormatarFone(v.telefone)}</div>
+          </div>
+          <span class="badge" style="background:${cor}22;color:${cor};border:1px solid ${cor}44">${st}</span>
+        </div>
+        <div style="font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--accent);margin:4px 0">${v.codigo_voucher || "—"}</div>
+        <div style="font-size:12px;color:var(--text);margin-bottom:4px"><strong>${v.oferta || "—"}</strong></div>
+        <div class="cliente-info">
+          <span>📅 Ativado: ${cri}</span>
+          <span>⏱ Expira: ${exp}</span>
+        </div>
+        <div class="cliente-acoes">
+          ${podeValidar
+            ? `<button class="btn-sm btn-disparar" onclick="v11ValidarUso('${v.id}')">✓ VALIDAR USO</button>`
+            : `<span class="badge" style="background:#1E1628;color:var(--muted);border:1px solid var(--border)">${st === "USADO" ? "Já validado" : (!diaOk ? "Hoje não é dia válido (seg/ter/qua)" : "Não validável")}</span>`
+          }
+          ${(st === "ATIVO" || st === "DISPONIVEL")
+            ? `<button class="btn-sm" onclick="v11CancelarVoucher('${v.id}')">Cancelar</button>`
+            : ""
+          }
+        </div>
+      </div>
+    `;
+  }).join("");
+};
+
+window.v11ValidarUso = async function(id) {
+  if (!ESTADO.db) return;
+  const operador = prompt("Identificação do operador (nome/iniciais):");
+  if (!operador) return;
+  const v = ESTADO.vouchers.find(x => x.id === id);
+  if (!v) return;
+
+  // confirmação dia válido
+  const hoje = new Date().getDay();
+  if (!V11_DIAS_VALIDOS.includes(hoje)) {
+    alert("Hoje não é dia válido para uso (somente seg/ter/qua).");
+    return;
+  }
+  // confirmação expiração
+  if (v.data_expiracao && new Date(v.data_expiracao) < new Date()) {
+    alert("Voucher expirado.");
+    return;
+  }
+
+  try {
+    const { updateDoc, doc, addDoc, collection } = await import("https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js");
+    await updateDoc(doc(ESTADO.db, "vouchers", id), {
+      status: "USADO",
+      data_uso: new Date().toISOString(),
+      operador,
+    });
+    await addDoc(collection(ESTADO.db, "eventos"), {
+      tipo: "voucher_usado",
+      codigo: v.codigo_voucher,
+      operador,
+      telefone: v.telefone,
+      nome: v.nome,
+      dataISO: new Date().toISOString(),
+    });
+    alert("Voucher validado com sucesso.");
+    v11BuscarVoucher();
+  } catch (e) {
+    console.error(e);
+    alert("Erro ao validar voucher.");
+  }
+};
+
+window.v11CancelarVoucher = async function(id) {
+  if (!ESTADO.db) return;
+  if (!confirm("Cancelar este voucher?")) return;
+  try {
+    const { updateDoc, doc } = await import("https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js");
+    await updateDoc(doc(ESTADO.db, "vouchers", id), {
+      status: "CANCELADO",
+      dataCancelamento: new Date().toISOString(),
+    });
+    v11BuscarVoucher();
+  } catch (e) { console.error(e); alert("Erro ao cancelar."); }
+};
+
+// ================================================================
+// BAIRROS — taxa por bairro
+// ================================================================
+function renderizarBairros() {
+  const lista = document.getElementById("v11-bairros-lista");
+  if (!lista) return;
+  const b = ESTADO.bairros || [];
+  if (!b.length) {
+    lista.innerHTML = "<div class='vazio'>Nenhum bairro cadastrado.</div>";
+    return;
+  }
+
+  // detectar campanha de delivery ativa agora
+  const desconto = v11CampanhaDescontoAtiva();
+
+  lista.innerHTML = b.map(x => {
+    const taxa = parseFloat(x.taxa_normal || 0);
+    const com = desconto ? +(taxa * 0.5).toFixed(2) : taxa;
+    const eco = desconto ? +(taxa - com).toFixed(2) : 0;
+    const cor = x.ativo === false ? "#6B5A3E" : "#3DBA6E";
+    return `
+      <div class="cliente-card" style="border-left:3px solid ${cor}">
+        <div class="cliente-header">
+          <div>
+            <div class="cliente-nome">${x.bairro || "—"}</div>
+            <div class="cliente-fone">Taxa normal: R$ ${taxa.toFixed(2)}</div>
+          </div>
+          <span class="badge" style="background:${cor}22;color:${cor};border:1px solid ${cor}44">
+            ${x.ativo === false ? "Inativo" : "Ativo"}
+          </span>
+        </div>
+        ${desconto ? `
+          <div style="display:flex;gap:14px;font-size:12px;margin-top:6px;flex-wrap:wrap">
+            <span style="color:var(--muted)">Com 50% OFF: <strong style="color:var(--text)">R$ ${com.toFixed(2)}</strong></span>
+            <span style="color:var(--verde)">Cliente economiza: R$ ${eco.toFixed(2)}</span>
+          </div>
+        ` : `<div style="font-size:11px;color:var(--muted);margin-top:6px">Nenhuma campanha de desconto ativa neste momento.</div>`}
+        <div class="cliente-acoes" style="margin-top:8px">
+          <button class="btn-sm" onclick="v11RemoverBairro('${x.id}')">Remover</button>
+          <button class="btn-sm" onclick="v11ToggleBairro('${x.id}', ${x.ativo === false})">${x.ativo === false ? "Ativar" : "Desativar"}</button>
+        </div>
+      </div>
+    `;
+  }).join("");
+}
+
+function v11CampanhaDescontoAtiva() {
+  // Há campanha "50% entrega" ativa agora?
+  const agora = new Date();
+  const dia = agora.getDay();
+  const min = agora.getHours()*60 + agora.getMinutes();
+  return (ESTADO.campanhasHorario || []).some(c => {
+    if (!c.ativo) return false;
+    const tipo = (c.tipoBeneficio || "").toLowerCase();
+    if (!/50.*entrega|grátis|gratis/.test(tipo)) return false;
+    const dias = Array.isArray(c.diasSemana) ? c.diasSemana : [];
+    if (!dias.includes(dia)) return false;
+    const ini = v11ParseHHMM(c.horaInicio);
+    const fim = v11ParseHHMM(c.horaFim);
+    if (ini == null || fim == null) return true;
+    return min >= ini && min <= fim;
+  });
+}
+
+window.v11AdicionarBairro = async function() {
+  if (!ESTADO.db) return alert("Firebase não conectado.");
+  const nome  = (document.getElementById("v11-bairro-nome")?.value || "").trim();
+  const taxaS = (document.getElementById("v11-bairro-taxa")?.value || "").replace(",",".");
+  const taxa  = parseFloat(taxaS);
+  if (!nome || isNaN(taxa)) return alert("Informe bairro e taxa.");
+  const { addDoc, collection } = await import("https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js");
+  await addDoc(collection(ESTADO.db, "bairros"), {
+    bairro: nome, taxa_normal: taxa, ativo: true,
+    criadoEm: new Date().toISOString(),
+  });
+  document.getElementById("v11-bairro-nome").value = "";
+  document.getElementById("v11-bairro-taxa").value = "";
+};
+
+window.v11RemoverBairro = async function(id) {
+  if (!ESTADO.db) return;
+  if (!confirm("Remover bairro?")) return;
+  const { deleteDoc, doc } = await import("https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js");
+  await deleteDoc(doc(ESTADO.db, "bairros", id));
+};
+
+window.v11ToggleBairro = async function(id, ativar) {
+  if (!ESTADO.db) return;
+  const { updateDoc, doc } = await import("https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js");
+  await updateDoc(doc(ESTADO.db, "bairros", id), { ativo: !!ativar });
+};
+
+// ================================================================
+// CAMPANHAS POR HORÁRIO
+// ================================================================
+function renderizarCampanhasHorario() {
+  const lista = document.getElementById("v11-camp-horario-lista");
+  if (!lista) return;
+  const c = ESTADO.campanhasHorario || [];
+  if (!c.length) {
+    lista.innerHTML = "<div class='vazio'>Nenhuma campanha cadastrada.</div>";
+    return;
+  }
+
+  // Avaliar status atual
+  const agora = new Date();
+  const dia = agora.getDay();
+  const min = agora.getHours()*60 + agora.getMinutes();
+
+  lista.innerHTML = c.map(x => {
+    const dias = Array.isArray(x.diasSemana) ? x.diasSemana : [];
+    const ini  = v11ParseHHMM(x.horaInicio);
+    const fim  = v11ParseHHMM(x.horaFim);
+    const noHorario = (ini == null || fim == null) ? true : (min >= ini && min <= fim);
+    const ativaAgora = x.ativo && dias.includes(dia) && noHorario;
+
+    const cor = !x.ativo ? "#6B5A3E" : (ativaAgora ? "#3DBA6E" : "#E8C23A");
+    const label = !x.ativo ? "Desativada" : (ativaAgora ? "ATIVA AGORA" : "Aguardando horário");
+
+    return `
+      <div class="cliente-card" style="border-left:3px solid ${cor}">
+        <div class="cliente-header">
+          <div>
+            <div class="cliente-nome">${x.nome || "—"}</div>
+            <div class="cliente-fone">${x.tipoBeneficio || "—"}</div>
+          </div>
+          <span class="badge" style="background:${cor}22;color:${cor};border:1px solid ${cor}44">${label}</span>
+        </div>
+        <div class="cliente-info">
+          <span>📅 ${dias.map(v11DiaLabel).join(", ") || "—"}</span>
+          <span>⏰ ${x.horaInicio || "—"} às ${x.horaFim || "—"}</span>
+          <span>📍 ${(x.bairros || []).join(", ") || "Todos"}</span>
+        </div>
+        <div class="cliente-acoes">
+          <button class="btn-sm" onclick="v11ToggleCampanha('${x.id}', ${!x.ativo})">${x.ativo ? "Desativar" : "Ativar"}</button>
+          <button class="btn-sm" onclick="v11RemoverCampanha('${x.id}')">Remover</button>
+        </div>
+      </div>
+    `;
+  }).join("");
+}
+
+window.v11AdicionarCampanha = async function() {
+  if (!ESTADO.db) return alert("Firebase não conectado.");
+  const nome  = (document.getElementById("v11-camp-nome")?.value || "").trim();
+  const ini   = (document.getElementById("v11-camp-inicio")?.value || "").trim();
+  const fim   = (document.getElementById("v11-camp-fim")?.value || "").trim();
+  const tipo  = (document.getElementById("v11-camp-tipo")?.value || "").trim();
+  const bStr  = (document.getElementById("v11-camp-bairros")?.value || "").trim();
+  const dias  = Array.from(document.querySelectorAll("[data-dia]:checked")).map(el => parseInt(el.dataset.dia,10));
+
+  if (!nome || !dias.length) return alert("Informe nome e ao menos 1 dia.");
+
+  const { addDoc, collection } = await import("https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js");
+  await addDoc(collection(ESTADO.db, "campanhas_horario"), {
+    nome,
+    diasSemana: dias,
+    horaInicio: ini || null,
+    horaFim: fim || null,
+    bairros: bStr ? bStr.split(",").map(s => s.trim()).filter(Boolean) : [],
+    tipoBeneficio: tipo || "50% entrega",
+    ativo: true,
+    criadoEm: new Date().toISOString(),
+  });
+
+  await addDoc(collection(ESTADO.db, "eventos"), {
+    tipo: "campanha_ativada",
+    nome, dias, ini, fim, tipoBeneficio: tipo,
+    dataISO: new Date().toISOString(),
+  });
+
+  ["v11-camp-nome","v11-camp-inicio","v11-camp-fim","v11-camp-tipo","v11-camp-bairros"]
+    .forEach(id => { const el = document.getElementById(id); if (el) el.value = ""; });
+  document.querySelectorAll("[data-dia]").forEach(el => { el.checked = false; });
+};
+
+window.v11ToggleCampanha = async function(id, ativar) {
+  if (!ESTADO.db) return;
+  const { updateDoc, doc } = await import("https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js");
+  await updateDoc(doc(ESTADO.db, "campanhas_horario", id), { ativo: !!ativar });
+};
+
+window.v11RemoverCampanha = async function(id) {
+  if (!ESTADO.db) return;
+  if (!confirm("Remover campanha?")) return;
+  const { deleteDoc, doc } = await import("https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js");
+  await deleteDoc(doc(ESTADO.db, "campanhas_horario", id));
+};
+
+// ================================================================
+// SUGESTÕES IA — analisa dados e mostra recomendações
+// IA APENAS SUGERE. NÃO EXECUTA NADA AUTOMATICAMENTE.
+// ================================================================
+function renderizarSugestoesIA() {
+  const out = document.getElementById("v11-ia-lista");
+  if (!out) return;
+
+  const sugestoes = v11GerarSugestoesLocais();
+  // mistura com sugestoes salvas no banco (que ainda não foram ignoradas/ativadas)
+  const persistidas = (ESTADO.sugestoesIA || []).filter(s => s.status !== "ignorada" && s.status !== "ativada");
+
+  const todas = [...sugestoes, ...persistidas];
+
+  if (!todas.length) {
+    out.innerHTML = "<div class='vazio'>A IA está observando os dados. Em breve, novas sugestões.</div>";
+    return;
+  }
+
+  out.innerHTML = todas.map((s, i) => {
+    const idAttr = s.id ? `data-id="${s.id}"` : `data-temp="${i}"`;
+    return `
+      <div class="cliente-card" style="border-left:3px solid var(--accent)" ${idAttr}>
+        <div class="cliente-header">
+          <div>
+            <div class="cliente-nome">🧠 ${s.titulo || "Sugestão da IA"}</div>
+            <div class="cliente-fone" style="color:var(--muted)">${s.observacao || ""}</div>
+          </div>
+        </div>
+        <div style="font-size:13px;color:var(--text);line-height:1.55;margin:6px 0 10px">
+          ${s.recomendacao || ""}
+        </div>
+        ${s.detalhes ? `<div style="font-size:11px;color:var(--muted);background:var(--card2);padding:8px 10px;border-radius:6px;margin-bottom:10px;font-family:'JetBrains Mono',monospace">${s.detalhes}</div>` : ""}
+        <div class="cliente-acoes">
+          <button class="btn-sm btn-disparar" onclick='v11AtivarSugestao(${JSON.stringify(s).replace(/'/g,"&#39;")})'>✓ ATIVAR CAMPANHA</button>
+          <button class="btn-sm" onclick='v11IgnorarSugestao(${JSON.stringify(s).replace(/'/g,"&#39;")})'>Ignorar</button>
+        </div>
+      </div>
+    `;
+  }).join("");
+}
+
+function v11GerarSugestoesLocais() {
+  const sug = [];
+  const v = ESTADO.vouchers || [];
+  const c = ESTADO.clientes || [];
+  const a = ESTADO.anonimos || [];
+
+  // ── Análise: dia da semana com baixo movimento ──
+  const acessosPorDia = [0,0,0,0,0,0,0];
+  [...c, ...a].forEach(x => {
+    const ts = x.dataISO || x.dataCadastro;
+    if (!ts) return;
+    try {
+      const d = new Date(ts);
+      if (!isNaN(d)) acessosPorDia[d.getDay()]++;
+    } catch(e) {}
+  });
+  const min = Math.min(...acessosPorDia);
+  const max = Math.max(...acessosPorDia);
+  if (max > 3 && min >= 0 && (max - min) >= 3) {
+    const dia = acessosPorDia.indexOf(min);
+    if (V11_DIAS_VALIDOS.includes(dia)) {
+      sug.push({
+        titulo: `${v11DiaLabel(dia)}-feira com baixo volume nas últimas semanas`,
+        observacao: `Acessos detectados: ${min} (vs. ${max} no melhor dia)`,
+        recomendacao: `Sugestão: Ativar campanha de 50% OFF na taxa de entrega.\nHorário: 18h às 20h\nBairros: bairros ativos no sistema`,
+        detalhes: `Acessos: D=${acessosPorDia[0]} | S=${acessosPorDia[1]} | T=${acessosPorDia[2]} | Q=${acessosPorDia[3]} | Q=${acessosPorDia[4]} | S=${acessosPorDia[5]} | S=${acessosPorDia[6]}`,
+        sugestaoCampanha: {
+          nome: `Boost ${v11DiaLabel(dia)}`,
+          diasSemana: [dia],
+          horaInicio: "18:00", horaFim: "20:00",
+          tipoBeneficio: "50% entrega",
+          bairros: [],
+        },
+      });
+    }
+  }
+
+  // ── Análise: bairros com mais clientes mas sem campanha ─
+  const porBairro = {};
+  c.forEach(x => {
+    const b = (x.bairro || "").trim();
+    if (b) porBairro[b] = (porBairro[b]||0)+1;
+  });
+  const topB = Object.entries(porBairro).sort((a,b)=>b[1]-a[1])[0];
+  if (topB && topB[1] >= 3) {
+    sug.push({
+      titulo: `Bairro ${topB[0]} concentra ${topB[1]} clientes`,
+      observacao: "Bairro de alta densidade de cadastros",
+      recomendacao: `Sugestão: Ativar campanha exclusiva de delivery para ${topB[0]}, com 50% OFF na taxa.`,
+      detalhes: `Clientes registrados em ${topB[0]}: ${topB[1]}`,
+      sugestaoCampanha: {
+        nome: `Bairro ${topB[0]}`,
+        diasSemana: [1,2,3],
+        horaInicio: "18:00", horaFim: "21:00",
+        tipoBeneficio: "50% entrega",
+        bairros: [topB[0]],
+      },
+    });
+  }
+
+  // ── Análise: vouchers ativos não usados há mais de 2 dias ──
+  const agora = new Date();
+  const vAtivos = v.filter(x => v11Status(x) === "ATIVO");
+  const antigos = vAtivos.filter(x => {
+    if (!x.data_criacao) return false;
+    const dias = (agora - new Date(x.data_criacao)) / (1000*60*60*24);
+    return dias >= 2;
+  });
+  if (antigos.length >= 3) {
+    sug.push({
+      titulo: `${antigos.length} vouchers ativos há mais de 2 dias sem uso`,
+      observacao: "Clientes pegaram o voucher mas não vieram ainda",
+      recomendacao: "Sugestão: Disparar lembrete via WhatsApp para esses clientes lembrando que o voucher expira em breve.",
+      detalhes: antigos.slice(0,5).map(x => `${x.nome} · ${x.codigo_voucher}`).join(" | "),
+    });
+  }
+
+  // ── Análise: uso baixo de vouchers ──
+  if (v.length >= 5) {
+    const usados = v.filter(x => v11Status(x) === "USADO").length;
+    const taxaUso = (usados / v.length) * 100;
+    if (taxaUso < 30) {
+      sug.push({
+        titulo: `Taxa de uso de vouchers em ${taxaUso.toFixed(0)}%`,
+        observacao: `${usados} usados de ${v.length} emitidos`,
+        recomendacao: "Sugestão: Tornar a oferta mais atraente ou facilitar o uso (ex: estender dias válidos para incluir quintas).",
+      });
+    }
+  }
+
+  return sug;
+}
+
+window.v11AtivarSugestao = async function(s) {
+  if (!ESTADO.db) return;
+  if (!s || !s.sugestaoCampanha) {
+    alert("Sugestão sem dados de campanha automática. Crie manualmente na aba Campanhas.");
+    return;
+  }
+  const sc = s.sugestaoCampanha;
+  if (!confirm(`Ativar campanha "${sc.nome}"?`)) return;
+
+  const { addDoc, collection } = await import("https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js");
+  await addDoc(collection(ESTADO.db, "campanhas_horario"), {
+    nome: sc.nome,
+    diasSemana: sc.diasSemana || [1,2,3],
+    horaInicio: sc.horaInicio || null,
+    horaFim: sc.horaFim || null,
+    bairros: sc.bairros || [],
+    tipoBeneficio: sc.tipoBeneficio || "50% entrega",
+    ativo: true,
+    origemSugestao: true,
+    criadoEm: new Date().toISOString(),
+  });
+
+  await addDoc(collection(ESTADO.db, "eventos"), {
+    tipo: "campanha_ativada",
+    origem: "sugestao_ia",
+    nome: sc.nome,
+    dataISO: new Date().toISOString(),
+  });
+
+  if (s.id) {
+    const { updateDoc, doc } = await import("https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js");
+    await updateDoc(doc(ESTADO.db, "sugestoes_ia", s.id), { status: "ativada" });
+  }
+  alert("Campanha ativada.");
+};
+
+window.v11IgnorarSugestao = async function(s) {
+  if (!ESTADO.db) return;
+  const { addDoc, collection } = await import("https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js");
+  await addDoc(collection(ESTADO.db, "eventos"), {
+    tipo: "campanha_ignorada",
+    titulo: s?.titulo || "—",
+    dataISO: new Date().toISOString(),
+  });
+
+  if (s.id) {
+    const { updateDoc, doc } = await import("https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js");
+    await updateDoc(doc(ESTADO.db, "sugestoes_ia", s.id), { status: "ignorada" });
+  } else {
+    // sugestão local — apenas oculta da tela
+    const card = document.querySelector(`[data-id], [data-temp]`);
+    // re-renderiza pra atualizar
+    renderizarSugestoesIA();
+  }
+};
+
+// ================================================================
+// ================================================================
+// V12 — MÓDULO LEADS FACEBOOK
+// MÓDULO ISOLADO: não altera nada acima.
+// Coleção: leads_facebook
+// Status: novo, em_atendimento, convertido, perdido
+// ================================================================
+// ================================================================
+
+const V12_STATUS = ["novo", "em_atendimento", "convertido", "perdido"];
+
+function v12CorStatus(s) {
+  return ({
+    novo:           "#4DA6FF",
+    em_atendimento: "#E8C23A",
+    convertido:     "#3DBA6E",
+    perdido:        "#E84040",
+  })[s] || "#6B5A3E";
+}
+
+function v12LabelStatus(s) {
+  return ({
+    novo:           "Novo",
+    em_atendimento: "Em atendimento",
+    convertido:     "Convertido",
+    perdido:        "Perdido",
+  })[s] || s;
+}
+
+function v12LimparFone(f) {
+  return (f || "").toString().replace(/\D/g, "");
+}
+
+function v12FormatarFone(f) {
+  const x = v12LimparFone(f);
+  if (!x) return "—";
+  if (x.length === 11) return `(${x.slice(0,2)}) ${x.slice(2,3)} ${x.slice(3,7)}-${x.slice(7)}`;
+  if (x.length === 10) return `(${x.slice(0,2)}) ${x.slice(2,6)}-${x.slice(6)}`;
+  return f;
+}
+
+// ================================================================
+// IDENTIFICAÇÃO / UNIFICAÇÃO COM CLIENTE EXISTENTE
+// ================================================================
+function v12BuscarClientePorTelefone(telefone) {
+  const t = v12LimparFone(telefone);
+  if (!t) return null;
+  return (ESTADO.clientes || []).find(c => v12LimparFone(c.whatsapp) === t) || null;
+}
+
+// ================================================================
+// CRIAR LEAD (manual) — botão na aba
+// ================================================================
+window.v12CriarLead = async function() {
+  if (!ESTADO.db) return alert("Firebase não conectado.");
+  const nome     = (document.getElementById("v12-novo-nome")?.value || "").trim();
+  const telefone = v12LimparFone(document.getElementById("v12-novo-telefone")?.value);
+  const perfil   = (document.getElementById("v12-novo-perfil")?.value || "").trim();
+  const campanha = (document.getElementById("v12-novo-campanha")?.value || "").trim();
+  const obs      = (document.getElementById("v12-novo-obs")?.value || "").trim();
+
+  if (!nome || nome.length < 2) return alert("Informe o nome do lead.");
+
+  try {
+    const { addDoc, collection } = await import("https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js");
+
+    // Verificar duplicação por telefone (se houver)
+    let vinculado = false;
+    let clienteIdVinculado = null;
+    let leadIdExistente = null;
+
+    if (telefone) {
+      // Já existe lead com mesmo telefone?
+      const dup = (ESTADO.leadsFacebook || []).find(l => v12LimparFone(l.telefone) === telefone);
+      if (dup) {
+        // Não criar novo: apenas reforçar origem facebook + atualizar campos vazios
+        const { updateDoc, doc } = await import("https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js");
+        const updates = { origem: "facebook" };
+        if (!dup.nome && nome) updates.nome = nome;
+        if (!dup.perfil_facebook && perfil) updates.perfil_facebook = perfil;
+        if (!dup.campanha && campanha) updates.campanha = campanha;
+        if (obs) updates.observacao = ((dup.observacao || "") + (dup.observacao ? "\n" : "") + obs).slice(0, 1500);
+        await updateDoc(doc(ESTADO.db, "leads_facebook", dup.id), updates);
+        leadIdExistente = dup.id;
+      }
+
+      // Cliente já existe com este telefone?
+      const cli = v12BuscarClientePorTelefone(telefone);
+      if (cli) {
+        vinculado = true;
+        clienteIdVinculado = cli.id;
+      }
+    }
+
+    if (!leadIdExistente) {
+      const lead = {
+        nome,
+        telefone: telefone || null,
+        perfil_facebook: perfil || null,
+        origem: "facebook",
+        campanha: campanha || "",
+        observacao: obs || "",
+        status: "novo",
+        vinculado,
+        clienteIdVinculado,
+        data_criacao: new Date().toISOString(),
+      };
+      await addDoc(collection(ESTADO.db, "leads_facebook"), lead);
+    }
+
+    // Registrar evento (sempre)
+    await addDoc(collection(ESTADO.db, "eventos"), {
+      tipo: "lead_facebook_captado",
+      nome,
+      telefone: telefone || null,
+      origem: "facebook",
+      data_hora: new Date().toISOString(),
+      dataISO: new Date().toISOString(),
+    });
+
+    // Limpar form
+    ["v12-novo-nome","v12-novo-telefone","v12-novo-perfil","v12-novo-campanha","v12-novo-obs"]
+      .forEach(id => { const el = document.getElementById(id); if (el) el.value = ""; });
+
+    if (leadIdExistente) {
+      alert("Lead já existia com esse telefone. Dados foram atualizados (sem duplicar).");
+    } else if (vinculado) {
+      alert("Lead criado e VINCULADO a um cliente já cadastrado (mesmo telefone).");
+    }
+  } catch (e) {
+    console.error("[V12] erro criar lead:", e);
+    alert("Erro ao criar lead. Veja o console.");
+  }
+};
+
+// ================================================================
+// EDITAR LEAD (telefone, nome, status, observação)
+// ================================================================
+window.v12EditarLead = async function(id, campo) {
+  if (!ESTADO.db) return;
+  const lead = (ESTADO.leadsFacebook || []).find(l => l.id === id);
+  if (!lead) return;
+
+  let valorAtual, novoValor, payload = {};
+
+  if (campo === "telefone") {
+    valorAtual = lead.telefone || "";
+    novoValor = prompt("Novo telefone (apenas números, com DDD):", valorAtual);
+    if (novoValor === null) return;
+    novoValor = v12LimparFone(novoValor);
+    if (novoValor && novoValor.length < 10) return alert("Telefone inválido.");
+    payload.telefone = novoValor || null;
+
+    // Re-rodar verificação de unificação se ganhou telefone
+    if (novoValor) {
+      const cli = v12BuscarClientePorTelefone(novoValor);
+      payload.vinculado = !!cli;
+      payload.clienteIdVinculado = cli ? cli.id : null;
+    } else {
+      payload.vinculado = false;
+      payload.clienteIdVinculado = null;
+    }
+  }
+  else if (campo === "nome") {
+    valorAtual = lead.nome || "";
+    novoValor = prompt("Novo nome:", valorAtual);
+    if (novoValor === null) return;
+    novoValor = novoValor.trim();
+    if (!novoValor) return alert("Nome não pode ficar vazio.");
+    payload.nome = novoValor;
+  }
+  else if (campo === "perfil") {
+    valorAtual = lead.perfil_facebook || "";
+    novoValor = prompt("Perfil Facebook (link ou identificador):", valorAtual);
+    if (novoValor === null) return;
+    payload.perfil_facebook = novoValor.trim() || null;
+  }
+  else if (campo === "campanha") {
+    valorAtual = lead.campanha || "";
+    novoValor = prompt("Campanha:", valorAtual);
+    if (novoValor === null) return;
+    payload.campanha = novoValor.trim();
+  }
+  else if (campo === "observacao") {
+    valorAtual = lead.observacao || "";
+    novoValor = prompt("Observação (substitui a atual):", valorAtual);
+    if (novoValor === null) return;
+    payload.observacao = novoValor;
+  }
+  else {
+    return;
+  }
+
+  try {
+    const { updateDoc, doc } = await import("https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js");
+    await updateDoc(doc(ESTADO.db, "leads_facebook", id), payload);
+  } catch (e) {
+    console.error("[V12] editar:", e);
+    alert("Erro ao salvar.");
+  }
+};
+
+// ================================================================
+// MUDAR STATUS
+// ================================================================
+window.v12MudarStatus = async function(id, novoStatus) {
+  if (!ESTADO.db) return;
+  if (!V12_STATUS.includes(novoStatus)) return;
+  try {
+    const { updateDoc, doc, addDoc, collection } = await import("https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js");
+    await updateDoc(doc(ESTADO.db, "leads_facebook", id), {
+      status: novoStatus,
+      dataAtualizacaoStatus: new Date().toISOString(),
+    });
+    await addDoc(collection(ESTADO.db, "eventos"), {
+      tipo: "lead_facebook_status_alterado",
+      leadId: id,
+      novoStatus,
+      dataISO: new Date().toISOString(),
+    });
+  } catch (e) {
+    console.error("[V12] status:", e);
+  }
+};
+
+// ================================================================
+// VINCULAR MANUALMENTE A UM CLIENTE EXISTENTE
+// ================================================================
+window.v12VincularCliente = async function(id) {
+  const lead = (ESTADO.leadsFacebook || []).find(l => l.id === id);
+  if (!lead) return;
+
+  // Se já tem telefone, tentar vincular automaticamente
+  if (lead.telefone) {
+    const cli = v12BuscarClientePorTelefone(lead.telefone);
+    if (cli) {
+      try {
+        const { updateDoc, doc } = await import("https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js");
+        await updateDoc(doc(ESTADO.db, "leads_facebook", id), {
+          vinculado: true,
+          clienteIdVinculado: cli.id,
+          dataVinculacao: new Date().toISOString(),
+        });
+        alert(`Vinculado automaticamente ao cliente: ${cli.nome}`);
+        return;
+      } catch (e) { console.error(e); }
+    }
+  }
+
+  // Vinculação manual via prompt
+  const termo = prompt("Buscar cliente por telefone ou nome:");
+  if (!termo) return;
+  const t = termo.trim().toLowerCase();
+  const tFone = v12LimparFone(t);
+
+  const candidatos = (ESTADO.clientes || []).filter(c => {
+    const fone = v12LimparFone(c.whatsapp);
+    const nome = (c.nome || "").toLowerCase();
+    return (tFone && fone.includes(tFone)) || nome.includes(t);
+  });
+
+  if (!candidatos.length) {
+    alert("Nenhum cliente encontrado com esse termo.");
+    return;
+  }
+
+  if (candidatos.length === 1) {
+    const c = candidatos[0];
+    if (!confirm(`Vincular este lead ao cliente "${c.nome}" (${v12FormatarFone(c.whatsapp)})?`)) return;
+    try {
+      const { updateDoc, doc } = await import("https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js");
+      const payload = {
+        vinculado: true,
+        clienteIdVinculado: c.id,
+        dataVinculacao: new Date().toISOString(),
+      };
+      // Se o lead não tem telefone, herda do cliente
+      if (!lead.telefone && c.whatsapp) payload.telefone = v12LimparFone(c.whatsapp);
+      await updateDoc(doc(ESTADO.db, "leads_facebook", id), payload);
+      alert("Vinculado.");
+    } catch (e) { console.error(e); alert("Erro ao vincular."); }
+    return;
+  }
+
+  // Múltiplos candidatos — escolher pelo prompt
+  const lista = candidatos.slice(0, 10).map((c, i) =>
+    `${i+1}) ${c.nome || "—"} · ${v12FormatarFone(c.whatsapp)}`
+  ).join("\n");
+  const escolha = prompt(`Encontrados ${candidatos.length} clientes. Digite o número:\n\n${lista}`);
+  const idx = parseInt(escolha, 10) - 1;
+  if (isNaN(idx) || idx < 0 || idx >= candidatos.length) return;
+
+  const c = candidatos[idx];
+  try {
+    const { updateDoc, doc } = await import("https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js");
+    const payload = {
+      vinculado: true,
+      clienteIdVinculado: c.id,
+      dataVinculacao: new Date().toISOString(),
+    };
+    if (!lead.telefone && c.whatsapp) payload.telefone = v12LimparFone(c.whatsapp);
+    await updateDoc(doc(ESTADO.db, "leads_facebook", id), payload);
+    alert("Vinculado.");
+  } catch (e) { console.error(e); alert("Erro ao vincular."); }
+};
+
+// ================================================================
+// CHAMAR NO WHATSAPP
+// ================================================================
+window.v12ChamarWhatsApp = function(id) {
+  const lead = (ESTADO.leadsFacebook || []).find(l => l.id === id);
+  if (!lead) return;
+  const fone = v12LimparFone(lead.telefone);
+  if (!fone) return alert("Lead sem telefone.");
+  const nome = (lead.nome || "").split(" ")[0] || "tudo bem";
+  const msg = encodeURIComponent(`Ola ${nome}! Aqui e da Pizzaria Barros. Recebemos seu contato pelo Facebook.`);
+  window.open(`https://wa.me/55${fone}?text=${msg}`, "_blank");
+
+  // Marcar status como em_atendimento (se estava como novo)
+  if (lead.status === "novo") {
+    v12MudarStatus(id, "em_atendimento");
+  }
+};
+
+// ================================================================
+// REMOVER LEAD
+// ================================================================
+window.v12RemoverLead = async function(id) {
+  if (!ESTADO.db) return;
+  if (!confirm("Remover este lead permanentemente?")) return;
+  try {
+    const { deleteDoc, doc } = await import("https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js");
+    await deleteDoc(doc(ESTADO.db, "leads_facebook", id));
+  } catch (e) { console.error(e); alert("Erro ao remover."); }
+};
+
+// ================================================================
+// FILTRO
+// ================================================================
+window.v12FiltrarLeads = function() {
+  renderizarLeadsFacebook();
+};
+
+// ================================================================
+// RENDER
+// ================================================================
+function renderizarLeadsFacebook() {
+  const lista = document.getElementById("v12-leads-lista");
+
+  // KPIs
+  const v = ESTADO.leadsFacebook || [];
+  const novos     = v.filter(l => l.status === "novo").length;
+  const atend     = v.filter(l => l.status === "em_atendimento").length;
+  const conv      = v.filter(l => l.status === "convertido").length;
+  const perdidos  = v.filter(l => l.status === "perdido").length;
+
+  const elT = document.getElementById("v12-kpi-total");      if (elT) elT.textContent = v.length;
+  const elN = document.getElementById("v12-kpi-novos");      if (elN) elN.textContent = novos;
+  const elA = document.getElementById("v12-kpi-atend");      if (elA) elA.textContent = atend;
+  const elC = document.getElementById("v12-kpi-convertidos");if (elC) elC.textContent = conv;
+  const elP = document.getElementById("v12-kpi-perdidos");   if (elP) elP.textContent = perdidos;
+
+  if (!lista) return;
+
+  // Filtro
+  const filtro = document.getElementById("v12-filtro")?.value || "todos";
+  let leads = [...v];
+  if (filtro === "sem_telefone") leads = leads.filter(l => !v12LimparFone(l.telefone));
+  else if (filtro === "com_telefone") leads = leads.filter(l => !!v12LimparFone(l.telefone));
+  else if (filtro === "vinculados") leads = leads.filter(l => l.vinculado);
+  else if (V12_STATUS.includes(filtro)) leads = leads.filter(l => l.status === filtro);
+
+  if (!leads.length) {
+    lista.innerHTML = "<div class='vazio'>Nenhum lead encontrado.</div>";
+    return;
+  }
+
+  lista.innerHTML = leads.slice(0, 100).map(l => {
+    const cor = v12CorStatus(l.status);
+    const fone = v12LimparFone(l.telefone);
+    const cri = l.data_criacao ? new Date(l.data_criacao).toLocaleString("pt-BR") : "—";
+    const clienteVinc = l.clienteIdVinculado
+      ? (ESTADO.clientes || []).find(c => c.id === l.clienteIdVinculado)
+      : null;
+
+    // botões de status
+    const optsStatus = V12_STATUS
+      .map(s => `<option value="${s}" ${l.status === s ? "selected" : ""}>${v12LabelStatus(s)}</option>`)
+      .join("");
+
+    return `
+      <div class="cliente-card" style="border-left:3px solid ${cor}">
+        <div class="cliente-header">
+          <div>
+            <div class="cliente-nome">📘 ${l.nome || "—"}</div>
+            <div class="cliente-fone">${fone ? v12FormatarFone(fone) : "<span style='color:var(--verm)'>sem telefone</span>"}</div>
+          </div>
+          <div class="cliente-badges">
+            <span class="badge" style="background:${cor}22;color:${cor};border:1px solid ${cor}44">${v12LabelStatus(l.status)}</span>
+            ${l.vinculado ? `<span class="badge" style="background:#3DBA6E22;color:#3DBA6E;border:1px solid #3DBA6E44">✓ vinculado</span>` : ""}
+          </div>
+        </div>
+
+        <div class="cliente-info">
+          <span>📅 ${cri}</span>
+          ${l.campanha ? `<span>🎯 ${l.campanha}</span>` : ""}
+          ${l.perfil_facebook ? `<span>👤 ${l.perfil_facebook.length > 28 ? l.perfil_facebook.slice(0,28)+"…" : l.perfil_facebook}</span>` : ""}
+          ${clienteVinc ? `<span style="color:var(--verde)">🔗 cliente: ${clienteVinc.nome}</span>` : ""}
+        </div>
+
+        ${l.observacao ? `<div style="font-size:11px;color:var(--muted);background:var(--card2);padding:6px 8px;border-radius:6px;margin:4px 0 8px;line-height:1.45;white-space:pre-wrap">${l.observacao}</div>` : ""}
+
+        <div class="cliente-acoes">
+          ${fone ? `<button class="btn-sm btn-wpp" onclick="v12ChamarWhatsApp('${l.id}')">💬 CHAMAR NO WHATSAPP</button>` : ""}
+          <select class="btn-sm" style="padding:4px 8px" onchange="v12MudarStatus('${l.id}', this.value)">${optsStatus}</select>
+          <button class="btn-sm" onclick="v12EditarLead('${l.id}','telefone')">✏️ Telefone</button>
+          <button class="btn-sm" onclick="v12EditarLead('${l.id}','nome')">✏️ Nome</button>
+          <button class="btn-sm" onclick="v12EditarLead('${l.id}','observacao')">✏️ Obs</button>
+          <button class="btn-sm" onclick="v12VincularCliente('${l.id}')">🔗 Vincular</button>
+          <button class="btn-sm" onclick="v12RemoverLead('${l.id}')">Remover</button>
+        </div>
+      </div>
+    `;
+  }).join("");
+}
+
+// ================================================================
+// AUTO-VINCULAÇÃO QUANDO O CLIENTE SE CADASTRA DEPOIS
+// (executa toda vez que ESTADO.clientes for atualizado)
+// ================================================================
+let v12LastClienteCount = 0;
+function v12AutoVincular() {
+  if (!ESTADO.db) return;
+  const clientes = ESTADO.clientes || [];
+  // só roda quando há mudança no número de clientes
+  if (clientes.length === v12LastClienteCount) return;
+  v12LastClienteCount = clientes.length;
+
+  const naoVinc = (ESTADO.leadsFacebook || []).filter(l => !l.vinculado && v12LimparFone(l.telefone));
+  if (!naoVinc.length) return;
+
+  (async () => {
+    try {
+      const { updateDoc, doc } = await import("https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js");
+      for (const lead of naoVinc) {
+        const cli = v12BuscarClientePorTelefone(lead.telefone);
+        if (cli) {
+          await updateDoc(doc(ESTADO.db, "leads_facebook", lead.id), {
+            vinculado: true,
+            clienteIdVinculado: cli.id,
+            dataVinculacao: new Date().toISOString(),
+          });
+        }
+      }
+    } catch (e) { /* silencioso */ }
+  })();
+}
+
+// Plugar v12AutoVincular ao listener de clientes — feito de forma não-invasiva
+// usando MutationObserver-like via interval leve (não polui inicializar)
+setInterval(v12AutoVincular, 3000);
+
+// ================================================================
+// ================================================================
+// V13 — PADRONIZAÇÃO + MAPA REAL + ANTI-DUPLICIDADE + EVENTOS
+// MÓDULO ISOLADO: não altera nada acima.
+// ================================================================
+// ================================================================
+
+// Pizzaria — info pública (números reais)
+const V13_PIZZARIA = {
+  nome: "Pizzaria Barros",
+  unidades: [
+    { id: "caruaru", nome: "Av. Caruaru", whatsapp: "5581971004885", whatsappFmt: "+55 81 97100-4885" },
+    { id: "brasil",  nome: "Av. Brasil",  whatsapp: "5581997914845", whatsappFmt: "+55 81 99791-4845" },
+  ],
+};
+
+// Coordenadas centrais de Caruaru (fallback do mapa)
+const V13_CARUARU_CENTER = [-8.2837, -35.9756];
+
+// ================================================================
+// NORMALIZAÇÃO DE TELEFONE — padroniza para 81999999999
+// ================================================================
+window.v13NormalizarFone = function(input) {
+  if (!input) return "";
+  let f = (input + "").replace(/\D/g, "");
+  // remove código do país +55 se vier no início
+  if (f.length > 11 && f.startsWith("55")) f = f.slice(2);
+  if (f.length > 11) f = f.slice(-11);
+  return f;
+};
+
+window.v13FormatarFone = function(fone) {
+  const f = v13NormalizarFone(fone);
+  if (!f) return "—";
+  if (f.length === 11) return `(${f.slice(0,2)}) ${f.slice(2,3)} ${f.slice(3,7)}-${f.slice(7)}`;
+  if (f.length === 10) return `(${f.slice(0,2)}) ${f.slice(2,6)}-${f.slice(6)}`;
+  return fone;
+};
+
+// ================================================================
+// REGISTRAR EVENTO GRANULAR (cliente_acessou_link, etc)
+// ================================================================
+window.v13RegistrarEvento = async function(tipo, dados = {}) {
+  if (!ESTADO.db) return;
+  try {
+    const { addDoc, collection } = await import("https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js");
+    await addDoc(collection(ESTADO.db, "eventos"), {
+      tipo,
+      ...dados,
+      dataISO: new Date().toISOString(),
+      createdAt: new Date().toISOString(),
+      source: dados.source || "admin",
+    });
+  } catch (e) { console.warn("[V13] evento:", e.message); }
+};
+
+// ================================================================
+// ANTI-DUPLICIDADE GLOBAL POR TELEFONE
+// (verifica em clientes, leads_facebook e vouchers)
+// ================================================================
+window.v13ChecarDuplicidade = function(telefone) {
+  const t = v13NormalizarFone(telefone);
+  if (!t) return { existe: false };
+
+  const cli = (ESTADO.clientes || []).find(c => v13NormalizarFone(c.whatsapp) === t);
+  if (cli) return { existe: true, tipo: "cliente", registro: cli };
+
+  const lead = (ESTADO.leadsFacebook || []).find(l => v13NormalizarFone(l.telefone) === t);
+  if (lead) return { existe: true, tipo: "lead_facebook", registro: lead };
+
+  return { existe: false };
+};
+
+// ================================================================
+// MAPA REAL — Leaflet + OpenStreetMap
+// ================================================================
+let v13Mapa = null;
+let v13ClusterLayer = null;
+let v13MarkersLayer = null;
+let v13UnidadesLayer = null;
+let v13LeafletCarregado = false;
+
+// Carrega Leaflet sob demanda (lazy)
+async function v13CarregarLeaflet() {
+  if (v13LeafletCarregado) return;
+
+  return new Promise((resolve, reject) => {
+    // CSS
+    if (!document.querySelector('link[data-leaflet]')) {
+      const css = document.createElement("link");
+      css.rel = "stylesheet";
+      css.href = "https://unpkg.com/leaflet@1.9.4/dist/leaflet.css";
+      css.setAttribute("data-leaflet", "1");
+      document.head.appendChild(css);
+    }
+    if (!document.querySelector('link[data-leaflet-cluster]')) {
+      const css2 = document.createElement("link");
+      css2.rel = "stylesheet";
+      css2.href = "https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.css";
+      css2.setAttribute("data-leaflet-cluster", "1");
+      document.head.appendChild(css2);
+      const css3 = document.createElement("link");
+      css3.rel = "stylesheet";
+      css3.href = "https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.Default.css";
+      css3.setAttribute("data-leaflet-cluster-default", "1");
+      document.head.appendChild(css3);
+    }
+
+    // JS Leaflet
+    const s1 = document.createElement("script");
+    s1.src = "https://unpkg.com/leaflet@1.9.4/dist/leaflet.js";
+    s1.onload = () => {
+      // JS MarkerCluster
+      const s2 = document.createElement("script");
+      s2.src = "https://unpkg.com/leaflet.markercluster@1.5.3/dist/leaflet.markercluster.js";
+      s2.onload = () => { v13LeafletCarregado = true; resolve(); };
+      s2.onerror = reject;
+      document.head.appendChild(s2);
+    };
+    s1.onerror = reject;
+    document.head.appendChild(s1);
+  });
+}
+
+window.v13InicializarMapaReal = async function() {
+  const status = document.getElementById("v13-mapa-status");
+  if (!status) return;
+
+  if (v13Mapa) {
+    // Já inicializado, só atualiza
+    v13RenderizarMarcadores();
+    setTimeout(() => v13Mapa.invalidateSize(), 100);
+    return;
+  }
+
+  status.textContent = "Carregando mapa...";
+
+  try {
+    await v13CarregarLeaflet();
+
+    const L = window.L;
+    if (!L) throw new Error("Leaflet não carregou");
+
+    v13Mapa = L.map("v13-mapa-real", {
+      center: V13_CARUARU_CENTER,
+      zoom: 13,
+      zoomControl: true,
+    });
+
+    L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      attribution: "© OpenStreetMap",
+      maxZoom: 19,
+    }).addTo(v13Mapa);
+
+    // Layer dedicado para unidades (sempre visível)
+    v13UnidadesLayer = L.layerGroup().addTo(v13Mapa);
+
+    // Cluster para clientes
+    v13ClusterLayer = L.markerClusterGroup({
+      showCoverageOnHover: false,
+      maxClusterRadius: 50,
+      iconCreateFunction: (cluster) => {
+        const count = cluster.getChildCount();
+        return L.divIcon({
+          html: `<div class="v13-cluster"><div>${count}</div></div>`,
+          className: "v13-cluster-wrap",
+          iconSize: [40, 40],
+        });
+      },
+    });
+    v13Mapa.addLayer(v13ClusterLayer);
+
+    v13RenderizarUnidades();
+    v13RenderizarMarcadores();
+
+    status.textContent = "";
+    setTimeout(() => v13Mapa.invalidateSize(), 200);
+  } catch (e) {
+    console.error("[V13] mapa:", e);
+    status.textContent = "Erro ao carregar mapa: " + e.message;
+  }
+};
+
+function v13RenderizarUnidades() {
+  if (!v13Mapa || !window.L) return;
+  const L = window.L;
+  v13UnidadesLayer.clearLayers();
+
+  UNIDADES.forEach(u => {
+    const icon = L.divIcon({
+      html: `<div class="v13-unidade-pin" style="background:${u.cor}"><div>🍕</div></div>`,
+      className: "v13-unidade-wrap",
+      iconSize: [42, 42],
+      iconAnchor: [21, 38],
+    });
+    const m = L.marker([u.lat, u.lng], { icon }).addTo(v13UnidadesLayer);
+    m.bindPopup(`
+      <div style="font-family:'DM Sans',sans-serif;min-width:180px">
+        <div style="font-weight:900;font-size:14px;color:#1A0E05">${V13_PIZZARIA.nome}</div>
+        <div style="font-size:13px;color:#555;margin-bottom:6px">${u.nome}</div>
+        <div style="font-size:12px;color:#333">📞 ${u.whatsappFmt}</div>
+        <a href="https://wa.me/${u.whatsapp}" target="_blank"
+          style="display:inline-block;margin-top:6px;padding:4px 10px;background:#25D366;color:white;border-radius:6px;text-decoration:none;font-size:11px;font-weight:700">
+          💬 Abrir WhatsApp
+        </a>
+      </div>
+    `);
+  });
+}
+
+function v13RenderizarMarcadores() {
+  if (!v13Mapa || !window.L || !v13ClusterLayer) return;
+  const L = window.L;
+  v13ClusterLayer.clearLayers();
+
+  // Filtro
+  const filtro = document.getElementById("v13-mapa-filtro")?.value || "todos";
+
+  // Coletar pontos
+  const pontos = [];
+
+  if (filtro === "todos" || filtro === "clientes") {
+    (ESTADO.clientes || []).forEach(c => {
+      if (c.lat && c.lng && !isNaN(c.lat) && !isNaN(c.lng)) {
+        pontos.push({
+          tipo: "cliente",
+          lat: c.lat, lng: c.lng,
+          nome: c.nome,
+          fone: c.whatsapp,
+          extra: c,
+          cor: "#3DBA6E",
+          icone: "👤",
+        });
+      }
+    });
+  }
+
+  if (filtro === "todos" || filtro === "anonimos") {
+    (ESTADO.anonimos || []).forEach(a => {
+      if (a.lat && a.lng && !isNaN(a.lat) && !isNaN(a.lng)) {
+        pontos.push({
+          tipo: "anonimo",
+          lat: a.lat, lng: a.lng,
+          nome: "Acesso anônimo",
+          extra: a,
+          cor: "#4DA6FF",
+          icone: "👁",
+        });
+      }
+    });
+  }
+
+  if (filtro === "todos" || filtro === "concorrentes") {
+    (ESTADO.concorrentes || []).forEach(c => {
+      if (c.lat && c.lng && !isNaN(c.lat) && !isNaN(c.lng)) {
+        pontos.push({
+          tipo: "concorrente",
+          lat: c.lat, lng: c.lng,
+          nome: c.nome || "Concorrente",
+          extra: c,
+          cor: "#E84040",
+          icone: "🏪",
+        });
+      }
+    });
+  }
+
+  // Adicionar ao cluster
+  pontos.forEach(p => {
+    const icon = L.divIcon({
+      html: `<div class="v13-pin" style="background:${p.cor}">${p.icone}</div>`,
+      className: "v13-pin-wrap",
+      iconSize: [28, 28],
+    });
+    const m = L.marker([p.lat, p.lng], { icon });
+    let popup = `
+      <div style="font-family:'DM Sans',sans-serif;min-width:160px">
+        <div style="font-weight:800;font-size:13px;color:#1A0E05">${p.nome}</div>
+        <div style="font-size:11px;color:#666;margin-bottom:4px">${p.tipo}</div>`;
+    if (p.fone) popup += `<div style="font-size:11px;color:#333">${v13FormatarFone(p.fone)}</div>`;
+    if (p.extra && p.extra.bairro) popup += `<div style="font-size:11px;color:#666">📍 ${p.extra.bairro}</div>`;
+    if (p.extra && p.extra.total_acessos) popup += `<div style="font-size:11px;color:#C8860A">🔄 ${p.extra.total_acessos} acessos</div>`;
+    popup += `</div>`;
+    m.bindPopup(popup);
+    v13ClusterLayer.addLayer(m);
+  });
+
+  // Atualizar contador
+  const cnt = document.getElementById("v13-mapa-contador");
+  if (cnt) cnt.textContent = `${pontos.length} pontos no mapa`;
+}
+
+window.v13FiltrarMapa = function() { v13RenderizarMarcadores(); };
+
+window.v13CentralizarMapa = function() {
+  if (v13Mapa) v13Mapa.setView(V13_CARUARU_CENTER, 13);
+};
+
+// Re-render do mapa quando dados mudam
+let v13LastDataHash = "";
+function v13MaybeAtualizarMapa() {
+  if (!v13Mapa) return;
+  const hash = `${(ESTADO.clientes||[]).length}-${(ESTADO.anonimos||[]).length}-${(ESTADO.concorrentes||[]).length}`;
+  if (hash === v13LastDataHash) return;
+  v13LastDataHash = hash;
+  v13RenderizarMarcadores();
+}
+setInterval(v13MaybeAtualizarMapa, 4000);
+
+// ================================================================
+// PREPARAÇÃO PARA HEATMAP (estrutura, não ativa)
+// ================================================================
+window.v13DadosParaHeatmap = function() {
+  // Retorna [[lat, lng, intensidade], ...] pronto pro Leaflet.heat futuro
+  const pts = [];
+  (ESTADO.clientes || []).forEach(c => {
+    if (c.lat && c.lng) pts.push([c.lat, c.lng, (c.total_acessos || 1)]);
+  });
+  (ESTADO.anonimos || []).forEach(a => {
+    if (a.lat && a.lng) pts.push([a.lat, a.lng, 0.5]);
+  });
+  return pts;
+};
+
+// ================================================================
+// ESTATÍSTICAS DE ACESSO (clientes únicos vs total)
+// ================================================================
+window.v13Stats = function() {
+  const c = ESTADO.clientes || [];
+  const totalClientes = c.length;
+  const totalAcessos = c.reduce((s, x) => s + (parseInt(x.total_acessos) || 1), 0);
+  const recentes = c.filter(x => {
+    if (!x.ultimo_acesso) return false;
+    const dias = (new Date() - new Date(x.ultimo_acesso)) / (1000*60*60*24);
+    return dias <= 7;
+  }).length;
+
+  const elT = document.getElementById("v13-stats-clientes");      if (elT) elT.textContent = totalClientes;
+  const elA = document.getElementById("v13-stats-acessos");       if (elA) elA.textContent = totalAcessos;
+  const elR = document.getElementById("v13-stats-recentes");      if (elR) elR.textContent = recentes;
+  const elM = document.getElementById("v13-stats-media");
+  if (elM) elM.textContent = totalClientes ? (totalAcessos / totalClientes).toFixed(1) : "0";
+}
+setInterval(v13Stats, 3000);
+
+// ================================================================
+// HOOK NA MUDANÇA DE ABA — inicializa mapa quando entra na aba
+// ================================================================
+const v13_originalMudarAba = window.mudarAba;
+window.mudarAba = function(aba) {
+  v13_originalMudarAba(aba);
+  if (aba === "mapa-real") {
+    setTimeout(() => v13InicializarMapaReal(), 100);
+  }
+  if (aba === "gerente") {
+    setTimeout(() => v14RenderizarPainelGerente(), 100);
+  }
+  if (aba === "usuarios") {
+    setTimeout(() => v14RenderizarUsuarios(), 100);
+  }
+  if (aba === "auditoria") {
+    setTimeout(() => v14RenderizarAuditoria(), 100);
+  }
+};
+
+// ================================================================
+// ================================================================
+// V14 — MULTI-PERFIL (super, gerente, operador) + AUDITORIA
+// ================================================================
+// ================================================================
+
+// ---------------------------------------------
+// AUDITORIA — registra toda ação administrativa
+// ---------------------------------------------
+window.v14Auditar = async function(acao, detalhes = {}) {
+  if (!ESTADO.db) return;
+  if (!ESTADO.sessao) return;
+  try {
+    const { addDoc, collection } = await import("https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js");
+    await addDoc(collection(ESTADO.db, "auditoria"), {
+      usuario: ESTADO.sessao.usuario || "—",
+      nomeUsuario: ESTADO.sessao.nome || "—",
+      perfil: ESTADO.sessao.perfil || "—",
+      acao,
+      detalhes: detalhes || {},
+      data_hora: new Date().toISOString(),
+      createdAt: new Date().toISOString(),
+    });
+  } catch (e) { console.warn("[V14] auditoria:", e.message); }
+};
+
+// ---------------------------------------------
+// PERMISSÕES — esconde abas conforme perfil
+// ---------------------------------------------
+window.v14AplicarPermissoes = function() {
+  const sess = ESTADO.sessao;
+  if (!sess) return;
+  const perfil = sess.perfil;
+
+  document.querySelectorAll("[data-perfil]").forEach(el => {
+    const perfis = (el.getAttribute("data-perfil") || "").split(",").map(s => s.trim());
+    if (!perfis.includes(perfil)) {
+      el.style.display = "none";
+    } else {
+      el.style.display = "";
+    }
+  });
+};
+
+// Verifica se a ação é permitida para o perfil atual
+window.v14Pode = function(acao) {
+  const p = ESTADO.sessao?.perfil || "";
+
+  // Super admin pode tudo
+  if (p === "super") return true;
+
+  // Listas de bloqueios e permissões
+  const apenasSuper = [
+    "remover_cliente", "remover_lead", "remover_voucher", "remover_bairro",
+    "remover_campanha", "remover_concorrente", "gerenciar_usuarios",
+    "exportar_banco", "alterar_config", "ver_auditoria", "remover_sugestao_ia",
+  ];
+  if (apenasSuper.includes(acao)) return false;
+
+  // Gerente pode operar
+  if (p === "gerente") {
+    const podeGerente = [
+      "validar_voucher", "ativar_campanha", "pausar_campanha", "ignorar_sugestao",
+      "criar_lead", "editar_lead", "criar_bairro", "ver_dashboard", "ver_clientes",
+      "registrar_observacao", "chamar_whatsapp", "ver_mapa",
+    ];
+    return podeGerente.includes(acao);
+  }
+
+  // Operador
+  if (p === "operador") {
+    return ["validar_voucher", "ver_promocao_ativa", "consultar_cliente"].includes(acao);
+  }
+
+  return false;
+};
+
+// ---------------------------------------------
+// HEADER — mostra usuário logado e perfil
+// ---------------------------------------------
+window.v14AtualizarHeaderUsuario = function() {
+  const el = document.getElementById("v14-header-user");
+  if (!el) return;
+  const s = ESTADO.sessao;
+  if (!s) return;
+  el.innerHTML = `
+    <span style="font-size:11px;color:var(--muted)">Conectado como</span>
+    <span style="font-size:13px;font-weight:700;color:var(--text)">${s.nome}</span>
+    <span class="badge" style="background:${v14CorPerfil(s.perfil)}22;color:${v14CorPerfil(s.perfil)};border:1px solid ${v14CorPerfil(s.perfil)}44">${v14LabelPerfil(s.perfil)}</span>
+  `;
+};
+
+function v14CorPerfil(p) {
+  return ({ super: "#E84040", gerente: "#C8860A", operador: "#4DA6FF" })[p] || "#888";
+}
+function v14LabelPerfil(p) {
+  return ({ super: "Super Admin", gerente: "Gerente", operador: "Operador" })[p] || p;
+}
+
+// ---------------------------------------------
+// USUÁRIOS — CRUD (apenas super_admin)
+// ---------------------------------------------
+window.v14CarregarUsuarios = async function() {
+  if (!ESTADO.db) return;
+  try {
+    const { collection, getDocs } = await import("https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js");
+    const snap = await getDocs(collection(ESTADO.db, "usuarios"));
+    ESTADO.usuarios = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    v14RenderizarUsuarios();
+  } catch (e) { console.warn("[V14] carregar usuarios:", e.message); }
+};
+
+window.v14CriarUsuario = async function() {
+  if (!v14Pode("gerenciar_usuarios")) return alert("Sem permissão.");
+
+  const usuario = (document.getElementById("v14-novo-usuario")?.value || "").trim().toLowerCase();
+  const nome    = (document.getElementById("v14-novo-nome")?.value    || "").trim();
+  const perfil  = (document.getElementById("v14-novo-perfil")?.value  || "").trim();
+  const senha   = (document.getElementById("v14-novo-senha")?.value   || "").trim();
+
+  if (!usuario || !nome || !perfil || !senha) return alert("Preencha todos os campos.");
+  if (senha.length < 4) return alert("Senha mínima: 4 caracteres.");
+  if (!["super","gerente","operador"].includes(perfil)) return alert("Perfil inválido.");
+
+  // Verificar se usuário já existe
+  if ((ESTADO.usuarios || []).some(u => u.usuario === usuario)) {
+    return alert("Já existe um usuário com este nome.");
+  }
+
+  try {
+    const senhaHash = await v14HashSenha(senha);
+    const { addDoc, collection } = await import("https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js");
+    await addDoc(collection(ESTADO.db, "usuarios"), {
+      usuario, nome, perfil, senhaHash,
+      ativo: true,
+      createdAt: new Date().toISOString(),
+      criadoPor: ESTADO.sessao?.usuario || "—",
+    });
+
+    v14Auditar("usuario_criado", { usuario, nome, perfil });
+
+    ["v14-novo-usuario","v14-novo-nome","v14-novo-senha"].forEach(id => {
+      const el = document.getElementById(id); if (el) el.value = "";
+    });
+
+    v14CarregarUsuarios();
+    alert("Usuário criado.");
+  } catch (e) {
+    console.error(e); alert("Erro ao criar usuário.");
+  }
+};
+
+window.v14ToggleUsuario = async function(id, ativar) {
+  if (!v14Pode("gerenciar_usuarios")) return alert("Sem permissão.");
+  try {
+    const { updateDoc, doc } = await import("https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js");
+    await updateDoc(doc(ESTADO.db, "usuarios", id), { ativo: !!ativar, updatedAt: new Date().toISOString() });
+    v14Auditar(ativar ? "usuario_reativado" : "usuario_desativado", { usuarioId: id });
+    v14CarregarUsuarios();
+  } catch (e) { console.error(e); alert("Erro."); }
+};
+
+window.v14ResetarSenha = async function(id) {
+  if (!v14Pode("gerenciar_usuarios")) return alert("Sem permissão.");
+  const novaSenha = prompt("Nova senha (mínimo 4 caracteres):");
+  if (!novaSenha || novaSenha.length < 4) return alert("Senha inválida.");
+  try {
+    const senhaHash = await v14HashSenha(novaSenha);
+    const { updateDoc, doc } = await import("https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js");
+    await updateDoc(doc(ESTADO.db, "usuarios", id), { senhaHash, updatedAt: new Date().toISOString() });
+    v14Auditar("senha_resetada", { usuarioId: id });
+    alert("Senha alterada.");
+  } catch (e) { console.error(e); alert("Erro."); }
+};
+
+window.v14RemoverUsuario = async function(id) {
+  if (!v14Pode("gerenciar_usuarios")) return alert("Sem permissão.");
+  if (!confirm("Remover usuário permanentemente?")) return;
+  try {
+    const { deleteDoc, doc } = await import("https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js");
+    await deleteDoc(doc(ESTADO.db, "usuarios", id));
+    v14Auditar("usuario_removido", { usuarioId: id });
+    v14CarregarUsuarios();
+  } catch (e) { console.error(e); alert("Erro."); }
+};
+
+function v14RenderizarUsuarios() {
+  const lista = document.getElementById("v14-usuarios-lista");
+  if (!lista) return;
+
+  v14CarregarUsuarios.__loaded || (v14CarregarUsuarios.__loaded = true, v14CarregarUsuarios());
+
+  const u = ESTADO.usuarios || [];
+  if (!u.length) {
+    lista.innerHTML = `
+      <div class="vazio">
+        Nenhum usuário cadastrado ainda.<br>
+        <span style="font-size:11px;color:var(--muted)">O super_admin acessa via senha master (acesso master no login).</span>
+      </div>`;
+    return;
+  }
+
+  lista.innerHTML = u.map(x => {
+    const cor = v14CorPerfil(x.perfil);
+    return `
+      <div class="cliente-card" style="border-left:3px solid ${cor};opacity:${x.ativo === false ? 0.55 : 1}">
+        <div class="cliente-header">
+          <div>
+            <div class="cliente-nome">${x.nome || "—"}</div>
+            <div class="cliente-fone" style="font-family:'JetBrains Mono',monospace">@${x.usuario}</div>
+          </div>
+          <div class="cliente-badges">
+            <span class="badge" style="background:${cor}22;color:${cor};border:1px solid ${cor}44">${v14LabelPerfil(x.perfil)}</span>
+            <span class="badge" style="background:${x.ativo === false ? '#E8404022;color:#E84040;border:1px solid #E8404044' : '#3DBA6E22;color:#3DBA6E;border:1px solid #3DBA6E44'}">${x.ativo === false ? "Desativado" : "Ativo"}</span>
+          </div>
+        </div>
+        <div class="cliente-acoes">
+          <button class="btn-sm" onclick="v14ResetarSenha('${x.id}')">🔑 Resetar senha</button>
+          <button class="btn-sm" onclick="v14ToggleUsuario('${x.id}', ${x.ativo === false})">${x.ativo === false ? "Reativar" : "Desativar"}</button>
+          <button class="btn-sm" onclick="v14RemoverUsuario('${x.id}')">Remover</button>
+        </div>
+      </div>
+    `;
+  }).join("");
+}
+
+// ---------------------------------------------
+// AUDITORIA — visualização (apenas super)
+// ---------------------------------------------
+async function v14CarregarAuditoria() {
+  if (!ESTADO.db) return;
+  try {
+    const { collection, query, orderBy, limit, getDocs } =
+      await import("https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js");
+    const snap = await getDocs(query(collection(ESTADO.db, "auditoria"), orderBy("data_hora", "desc"), limit(200)));
+    ESTADO.auditoria = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+  } catch (e) { console.warn("[V14] auditoria:", e.message); }
+}
+
+async function v14RenderizarAuditoria() {
+  await v14CarregarAuditoria();
+  const lista = document.getElementById("v14-auditoria-lista");
+  if (!lista) return;
+  const a = ESTADO.auditoria || [];
+  if (!a.length) {
+    lista.innerHTML = "<div class='vazio'>Sem registros de auditoria.</div>";
+    return;
+  }
+
+  lista.innerHTML = a.map(x => {
+    const cor = v14CorPerfil(x.perfil);
+    const data = x.data_hora ? new Date(x.data_hora).toLocaleString("pt-BR") : "—";
+    return `
+      <div class="cliente-card" style="border-left:3px solid ${cor};padding:8px 10px">
+        <div style="display:flex;justify-content:space-between;font-size:11px;align-items:center;gap:6px;flex-wrap:wrap">
+          <strong style="color:var(--text)">${x.acao || "—"}</strong>
+          <span class="badge" style="background:${cor}22;color:${cor};border:1px solid ${cor}44;font-size:9px">${v14LabelPerfil(x.perfil)}</span>
+          <span style="color:var(--muted);font-size:10px">${data}</span>
+        </div>
+        <div style="font-size:11px;color:var(--text);margin-top:2px">${x.nomeUsuario || "—"} <span style="color:var(--muted)">(@${x.usuario})</span></div>
+        ${x.detalhes && Object.keys(x.detalhes).length ? `<div style="font-size:10px;color:var(--muted);margin-top:4px;font-family:'JetBrains Mono',monospace;background:var(--card2);padding:4px 6px;border-radius:4px;word-break:break-all">${JSON.stringify(x.detalhes).slice(0,200)}</div>` : ""}
+      </div>
+    `;
+  }).join("");
+}
+
+// ---------------------------------------------
+// PAINEL DO GERENTE — visão consolidada
+// ---------------------------------------------
+window.v14RenderizarPainelGerente = function() {
+  // Vouchers
+  const v = ESTADO.vouchers || [];
+  const hoje = new Date(); hoje.setHours(0,0,0,0);
+  const usadosHoje = v.filter(x => {
+    if (x.status !== "USADO" || !x.data_uso) return false;
+    return new Date(x.data_uso) >= hoje;
+  }).length;
+  const ativos = v.filter(x => x.status === "ATIVO").length;
+
+  // Clientes captados hoje
+  const captadosHoje = (ESTADO.clientes || []).filter(c => {
+    const d = c.dataCadastro || c.criadoEm;
+    if (!d) return false;
+    return new Date(d) >= hoje;
+  }).length;
+
+  // Campanhas ativas agora
+  const agora = new Date();
+  const dia = agora.getDay();
+  const min = agora.getHours()*60 + agora.getMinutes();
+  const campsAtivas = (ESTADO.campanhasHorario || []).filter(c => {
+    if (!c.ativo) return false;
+    const dias = Array.isArray(c.diasSemana) ? c.diasSemana : [];
+    if (!dias.includes(dia)) return false;
+    const ini = v11ParseHHMM ? v11ParseHHMM(c.horaInicio) : null;
+    const fim = v11ParseHHMM ? v11ParseHHMM(c.horaFim) : null;
+    if (ini == null || fim == null) return true;
+    return min >= ini && min <= fim;
+  });
+
+  // KPIs
+  const set = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = val; };
+  set("v14-ger-vouchers-ativos", ativos);
+  set("v14-ger-vouchers-usados", usadosHoje);
+  set("v14-ger-clientes-hoje", captadosHoje);
+  set("v14-ger-camps-ativas", campsAtivas.length);
+
+  // Bairros mais ativos (top 5 por contagem de clientes)
+  const porBairro = {};
+  (ESTADO.clientes || []).forEach(c => {
+    const b = (c.bairro || "").trim();
+    if (b) porBairro[b] = (porBairro[b] || 0) + 1;
+  });
+  const top = Object.entries(porBairro).sort((a,b) => b[1]-a[1]).slice(0,5);
+  const elB = document.getElementById("v14-ger-bairros");
+  if (elB) {
+    elB.innerHTML = top.length
+      ? top.map(([b,n]) => `<div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border);font-size:13px"><span>📍 ${b}</span><strong style="color:var(--accent)">${n}</strong></div>`).join("")
+      : "<div class='vazio'>Sem dados de bairro ainda.</div>";
+  }
+
+  // Campanhas ativas — lista
+  const elC = document.getElementById("v14-ger-camps-lista");
+  if (elC) {
+    elC.innerHTML = campsAtivas.length
+      ? campsAtivas.map(c => `
+          <div class="cliente-card" style="border-left:3px solid #3DBA6E;padding:8px 10px">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+              <div>
+                <strong style="font-size:13px">${c.nome}</strong>
+                <div style="font-size:11px;color:var(--muted)">${c.tipoBeneficio || "—"} · ${c.horaInicio || ""}-${c.horaFim || ""}</div>
+              </div>
+              <button class="btn-sm" onclick="v14PausarCampanha('${c.id}')">⏸ Pausar</button>
+            </div>
+          </div>
+        `).join("")
+      : "<div class='vazio'>Nenhuma campanha ativa neste momento.</div>";
+  }
+
+  // Sugestões IA — usar a renderização já existente do V11 (passa um wrapper)
+  const elS = document.getElementById("v14-ger-sugestoes");
+  if (elS && typeof v11GerarSugestoesLocais === "function") {
+    const sug = v11GerarSugestoesLocais();
+    elS.innerHTML = sug.length
+      ? sug.slice(0,3).map(s => `
+          <div class="cliente-card" style="border-left:3px solid var(--accent);padding:8px 10px">
+            <div style="font-size:12px;font-weight:700">🧠 ${s.titulo}</div>
+            <div style="font-size:11px;color:var(--muted);margin-top:2px;line-height:1.4">${(s.recomendacao || '').split('\\n')[0]}</div>
+          </div>
+        `).join("")
+      : "<div class='vazio'>Sem sugestões da IA neste momento.</div>";
+  }
+
+  // Últimos leads Facebook (top 5)
+  const elL = document.getElementById("v14-ger-leads");
+  if (elL) {
+    const leads = (ESTADO.leadsFacebook || []).slice(0, 5);
+    elL.innerHTML = leads.length
+      ? leads.map(l => `
+          <div style="display:flex;justify-content:space-between;align-items:center;padding:6px 0;border-bottom:1px solid var(--border);font-size:12px;gap:8px;flex-wrap:wrap">
+            <div>
+              <strong>📘 ${l.nome || "—"}</strong>
+              <span style="color:var(--muted);font-size:11px">· ${l.status || "novo"}</span>
+            </div>
+            ${l.telefone ? `<button class="btn-sm" onclick="v12ChamarWhatsApp('${l.id}')">💬</button>` : ""}
+          </div>
+        `).join("")
+      : "<div class='vazio'>Sem leads do Facebook ainda.</div>";
+  }
+};
+
+window.v14PausarCampanha = async function(id) {
+  if (!v14Pode("pausar_campanha")) return alert("Sem permissão.");
+  if (!confirm("Pausar esta campanha?")) return;
+  try {
+    const { updateDoc, doc } = await import("https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js");
+    await updateDoc(doc(ESTADO.db, "campanhas_horario", id), { ativo: false });
+    v14Auditar("campanha_pausada", { campanhaId: id });
+    v14RenderizarPainelGerente();
+  } catch (e) { console.error(e); alert("Erro."); }
+};
+
+window.v14RegistrarObservacao = async function() {
+  if (!v14Pode("registrar_observacao")) return alert("Sem permissão.");
+  const obs = (document.getElementById("v14-ger-obs")?.value || "").trim();
+  if (!obs) return alert("Digite a observação.");
+  await v14Auditar("observacao_registrada", { texto: obs });
+  document.getElementById("v14-ger-obs").value = "";
+  alert("Observação registrada.");
+};
+
+// Refresh do painel do gerente a cada 10s quando aberto
+setInterval(() => {
+  if (ESTADO.abaAdmin === "gerente" && document.getElementById("aba-gerente")?.style.display === "block") {
+    v14RenderizarPainelGerente();
+  }
+}, 10000);
+
+// ================================================================
+// TELA DO OPERADOR — minimalista, full screen
+// ================================================================
+window.v14InicializarTelaOperador = function() {
+  v14AtualizarPromocaoAtiva();
+  setInterval(v14AtualizarPromocaoAtiva, 30000);
+};
+
+window.v14AtualizarPromocaoAtiva = function() {
+  const el = document.getElementById("v14-op-promocao");
+  if (!el) return;
+
+  const agora = new Date();
+  const dia = agora.getDay();
+  const min = agora.getHours()*60 + agora.getMinutes();
+  const ativas = (ESTADO.campanhasHorario || []).filter(c => {
+    if (!c.ativo) return false;
+    const dias = Array.isArray(c.diasSemana) ? c.diasSemana : [];
+    if (!dias.includes(dia)) return false;
+    const ini = v11ParseHHMM(c.horaInicio);
+    const fim = v11ParseHHMM(c.horaFim);
+    if (ini == null || fim == null) return true;
+    return min >= ini && min <= fim;
+  });
+
+  if (!ativas.length) {
+    el.innerHTML = `<div style="opacity:0.6">Nenhuma promoção ativa neste momento.</div>`;
+    return;
+  }
+  el.innerHTML = ativas.map(c => `
+    <div style="background:rgba(61,186,110,0.1);border:1px solid #3DBA6E55;border-radius:10px;padding:10px 14px;margin-bottom:6px">
+      <div style="font-weight:900;color:#3DBA6E;font-size:14px">${c.nome}</div>
+      <div style="font-size:12px;color:rgba(255,255,255,0.8);margin-top:2px">${c.tipoBeneficio || "—"} · ${c.horaInicio || ""}-${c.horaFim || ""}</div>
+    </div>
+  `).join("");
+};
+
+window.v14OpBuscar = function() {
+  const termo = (document.getElementById("v14-op-busca")?.value || "").trim().toLowerCase();
+  const out   = document.getElementById("v14-op-resultado");
+  if (!out) return;
+  if (!termo) {
+    out.innerHTML = "";
+    return;
+  }
+
+  const r = (ESTADO.vouchers || []).filter(v => {
+    const tel  = (v.telefone || "").toLowerCase();
+    const nome = (v.nome || "").toLowerCase();
+    const cod  = (v.codigo_voucher || "").toLowerCase();
+    return tel.includes(termo) || nome.includes(termo) || cod.includes(termo);
+  });
+
+  if (!r.length) {
+    out.innerHTML = `<div style="text-align:center;padding:40px 20px;font-size:16px;color:rgba(255,255,255,0.5)">Nenhum voucher encontrado para "${termo}"</div>`;
+    return;
+  }
+
+  out.innerHTML = r.slice(0, 10).map(v => {
+    const st = v11Status(v);
+    const cor = v11CorStatus(st);
+    const cri = v.data_criacao ? new Date(v.data_criacao).toLocaleString("pt-BR") : "—";
+    const hojeDia = new Date().getDay();
+    const diaOk = [1,2,3].includes(hojeDia);
+    const podeValidar = (st === "ATIVO" || st === "DISPONIVEL") && diaOk;
+
+    return `
+      <div style="background:rgba(255,255,255,0.04);border:2px solid ${cor};border-radius:14px;padding:18px;margin-bottom:14px">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px">
+          <div>
+            <div style="font-size:20px;font-weight:900">${v.nome || "—"}</div>
+            <div style="font-size:14px;color:rgba(255,255,255,0.7);font-family:'JetBrains Mono',monospace">${v11FormatarFone(v.telefone)}</div>
+          </div>
+          <span style="background:${cor};color:#fff;padding:6px 14px;border-radius:999px;font-weight:900;font-size:13px;letter-spacing:1px">${st}</span>
+        </div>
+        <div style="background:#000;color:#FFD36A;font-family:'JetBrains Mono',monospace;font-size:18px;font-weight:900;padding:10px 14px;border-radius:8px;margin-bottom:10px;text-align:center;letter-spacing:1px">${v.codigo_voucher || "—"}</div>
+        <div style="font-size:14px;margin-bottom:8px"><strong>${v.oferta || "—"}</strong></div>
+        <div style="font-size:12px;color:rgba(255,255,255,0.6);margin-bottom:14px">📅 ${cri}</div>
+        ${podeValidar
+          ? `<button onclick="v14OpValidar('${v.id}')" style="width:100%;background:linear-gradient(135deg,#3DBA6E,#2A8C4F);color:#fff;border:0;padding:18px;font-size:18px;font-weight:900;border-radius:12px;cursor:pointer;text-transform:uppercase">✓ VALIDAR USO</button>`
+          : `<div style="text-align:center;padding:14px;background:rgba(0,0,0,0.3);border-radius:10px;color:${cor};font-weight:700">${st === "USADO" ? "Voucher já validado" : (!diaOk ? "Hoje não é dia válido (seg/ter/qua)" : "Não pode ser validado")}</div>`
+        }
+      </div>
+    `;
+  }).join("");
+};
+
+window.v14OpValidar = async function(id) {
+  if (!v14Pode("validar_voucher")) return alert("Sem permissão.");
+  const v = (ESTADO.vouchers || []).find(x => x.id === id);
+  if (!v) return;
+
+  if (!confirm(`Validar voucher ${v.codigo_voucher} de ${v.nome}?`)) return;
+
+  try {
+    const { updateDoc, doc, addDoc, collection } = await import("https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js");
+    await updateDoc(doc(ESTADO.db, "vouchers", id), {
+      status: "USADO",
+      data_uso: new Date().toISOString(),
+      operador: ESTADO.sessao?.nome || "operador",
+    });
+    await addDoc(collection(ESTADO.db, "eventos"), {
+      tipo: "voucher_usado",
+      codigo: v.codigo_voucher,
+      operador: ESTADO.sessao?.nome,
+      telefone: v.telefone,
+      nome: v.nome,
+      dataISO: new Date().toISOString(),
+    });
+    v14Auditar("voucher_validado", { codigo: v.codigo_voucher, cliente: v.nome });
+
+    document.getElementById("v14-op-resultado").innerHTML = `
+      <div style="text-align:center;padding:50px 20px;background:rgba(61,186,110,0.15);border:2px solid #3DBA6E;border-radius:18px">
+        <div style="font-size:64px;margin-bottom:14px">✓</div>
+        <div style="font-size:24px;font-weight:900;color:#3DBA6E;margin-bottom:6px">VOUCHER VALIDADO</div>
+        <div style="font-size:14px;color:rgba(255,255,255,0.7)">${v.nome} · ${v.codigo_voucher}</div>
+      </div>
+    `;
+    document.getElementById("v14-op-busca").value = "";
+    setTimeout(() => { document.getElementById("v14-op-resultado").innerHTML = ""; }, 4000);
+  } catch (e) {
+    console.error(e); alert("Erro ao validar.");
+  }
+};
+
+</script>
+
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Playfair+Display:wght@700;900&family=DM+Sans:wght@300;400;500;600&family=JetBrains+Mono:wght@400;600&display=swap');
+
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+:root {
+  --bg:      #07050A;
+  --card:    #0F0C14;
+  --card2:   #140F1C;
+  --border:  #1E1628;
+  --accent:  #C8860A;
+  --red:     #C84A2A;
+  --text:    #EDE0C8;
+  --muted:   #6B5A3E;
+  --light:   #FFF8EC;
+  --verde:   #3DBA6E;
+  --amarela: #E8C23A;
+  --verm:    #E84040;
+  --wpp:     #25D366;
+  --ig:      #C13584;
+}
+
+html, body { height: 100%; background: var(--bg); color: var(--text); font-family: 'DM Sans', sans-serif; font-size: 13px; }
+
+/* ── TELA LOGIN ── */
+#tela-login {
+  position: fixed; inset: 0; z-index: 1000;
+  background: var(--bg);
+  display: flex; align-items: center; justify-content: center;
+}
+
+.login-card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 40px 36px;
+  text-align: center;
+  width: 320px;
+  box-shadow: 0 8px 40px rgba(200,134,10,0.15);
+}
+
+.login-logo { font-size: 40px; margin-bottom: 16px; }
+
+.login-titulo {
+  font-family: 'Playfair Display', serif;
+  font-size: 22px;
+  color: var(--light);
+  margin-bottom: 4px;
+}
+
+.login-sub { font-size: 11px; color: var(--muted); letter-spacing: 2px; margin-bottom: 24px; }
+
+.login-input {
+  width: 100%; padding: 12px 14px;
+  background: var(--bg);
+  border: 1.5px solid var(--border);
+  border-radius: 10px;
+  color: var(--text);
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 14px;
+  letter-spacing: 2px;
+  text-align: center;
+  margin-bottom: 12px;
+  outline: none;
+}
+
+.login-input:focus { border-color: var(--accent); }
+
+.btn-login {
+  width: 100%; padding: 12px;
+  background: linear-gradient(135deg, var(--accent), #E8A820);
+  color: #fff;
+  border: none; border-radius: 10px;
+  font-family: 'DM Sans', sans-serif;
+  font-size: 14px; font-weight: 700;
+  cursor: pointer;
+  transition: opacity 0.2s;
+}
+
+.btn-login:hover { opacity: 0.9; }
+#login-erro { color: var(--verm); font-size: 12px; margin-top: 8px; min-height: 16px; }
+.login-hint{font-size:11px;color:var(--muted);margin-top:10px;line-height:1.4}
+.btn-sair{border:1px solid var(--border);background:rgba(255,255,255,.04);color:var(--muted);border-radius:999px;padding:8px 12px;font-size:11px;font-weight:800;cursor:pointer;text-transform:uppercase}
+
+/* ── LAYOUT ADM ── */
+#tela-adm {
+  display: none;
+  height: 100vh;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* HEADER */
+.adm-header {
+  background: var(--card);
+  border-bottom: 1px solid var(--border);
+  padding: 0 16px;
+  height: 50px;
+  display: flex; align-items: center; justify-content: space-between;
+  flex-shrink: 0;
+}
+
+.adm-logo {
+  display: flex; align-items: center; gap: 10px;
+}
+
+.adm-logo-icone {
+  width: 32px; height: 32px; border-radius: 50%;
+  background: rgba(200,134,10,0.15);
+  border: 1.5px solid rgba(200,134,10,0.5);
+  display: flex; align-items: center; justify-content: center;
+  font-size: 15px;
+}
+
+.adm-logo-nome {
+  font-family: 'Playfair Display', serif;
+  font-size: 16px; font-weight: 700; letter-spacing: 2px;
+}
+
+.adm-logo-nome .acento { color: var(--accent); }
+.adm-logo-nome .red    { color: var(--red); }
+
+.adm-logo-sub { font-size: 7px; color: var(--muted); letter-spacing: 3px; }
+
+.header-status {
+  display: flex; align-items: center; gap: 6px;
+  font-size: 10px; color: var(--muted); font-family: 'JetBrains Mono', monospace;
+}
+
+.dot-status { width: 6px; height: 6px; border-radius: 50%; background: var(--amarela); }
+
+/* NAV */
+.adm-nav {
+  background: var(--card);
+  border-bottom: 1px solid var(--border);
+  display: flex; overflow-x: auto;
+  flex-shrink: 0;
+}
+
+.nav-btn {
+  padding: 9px 14px;
+  background: none; border: none;
+  border-bottom: 2px solid transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font-family: 'DM Sans', sans-serif;
+  font-size: 11px; font-weight: 600;
+  white-space: nowrap;
+  transition: color 0.2s, border-color 0.2s;
+}
+
+.nav-btn:hover { color: var(--text); }
+.nav-btn.ativo  { color: var(--accent); border-bottom-color: var(--accent); }
+
+/* CONTEUDO */
+.adm-body { flex: 1; overflow-y: auto; }
+
+.aba-conteudo { display: none; padding: 14px; }
+#aba-overview { display: block; }
+
+/* KPI GRID */
+.kpi-grid { display: grid; grid-template-columns: repeat(3,1fr); gap: 10px; margin-bottom: 14px; }
+
+.kpi-card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 10px; padding: 14px;
+}
+
+.kpi-label { font-size: 9px; color: var(--muted); letter-spacing: 1.5px; text-transform: uppercase; margin-bottom: 6px; }
+.kpi-valor { font-size: 28px; font-weight: 700; line-height: 1; }
+
+/* GRID 2 COLUNAS */
+.grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; }
+
+/* SECTION */
+.section {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 10px; padding: 14px;
+  margin-bottom: 12px;
+}
+
+.section-titulo {
+  font-size: 10px; color: var(--muted); letter-spacing: 2px;
+  text-transform: uppercase; margin-bottom: 12px;
+  display: flex; justify-content: space-between; align-items: center;
+}
+
+/* BADGES */
+.badge {
+  display: inline-block;
+  padding: 2px 8px; border-radius: 100px;
+  font-size: 9px; font-weight: 700;
+}
+
+/* CLIENTES */
+.cliente-card {
+  background: var(--card2);
+  border: 1px solid var(--border);
+  border-radius: 8px; padding: 12px;
+  margin-bottom: 8px;
+}
+
+.cliente-header { display: flex; justify-content: space-between; margin-bottom: 6px; }
+.cliente-nome   { font-size: 13px; font-weight: 600; color: var(--light); }
+.cliente-fone   { font-size: 11px; color: var(--muted); font-family: 'JetBrains Mono', monospace; }
+.cliente-badges { display: flex; gap: 5px; flex-wrap: wrap; justify-content: flex-end; }
+.cliente-info   { display: flex; gap: 10px; flex-wrap: wrap; font-size: 10px; color: var(--muted); margin-bottom: 8px; }
+.cliente-acoes  { display: flex; gap: 6px; flex-wrap: wrap; }
+
+/* BOTOES */
+.btn-sm {
+  padding: 4px 10px; border-radius: 5px;
+  border: 1px solid var(--border);
+  background: none; color: var(--muted);
+  cursor: pointer; font-family: 'DM Sans', sans-serif;
+  font-size: 10px; transition: all 0.15s;
+}
+
+.btn-sm:hover { background: var(--card2); color: var(--text); }
+
+.btn-wpp { border-color: rgba(37,211,102,0.4); color: var(--wpp); background: rgba(37,211,102,0.08); }
+.btn-disparar { border-color: rgba(200,134,10,0.4); color: var(--accent); background: rgba(200,134,10,0.08); }
+.btn-danger { border-color: rgba(232,64,64,0.4); color: var(--verm); }
+
+/* CAMPANHAS */
+.campanha-card {
+  background: var(--card2);
+  border: 1px solid var(--border);
+  border-radius: 8px; padding: 12px;
+  margin-bottom: 8px;
+}
+
+.campanha-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+.campanha-nome   { font-size: 13px; font-weight: 600; margin-left: 6px; }
+.campanha-count  { font-size: 22px; font-weight: 700; }
+.campanha-lista  { margin-bottom: 8px; }
+.campanha-membro { font-size: 11px; color: var(--muted); padding: 2px 0; }
+.campanha-mais   { font-size: 10px; color: var(--accent); }
+.campanha-acoes  { display: flex; gap: 6px; }
+
+/* LINKS */
+.link-card {
+  background: var(--card2);
+  border: 1px solid var(--border);
+  border-radius: 8px; padding: 12px;
+  margin-bottom: 8px;
+}
+
+.link-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }
+.link-url    { font-size: 9px; color: var(--muted); font-family: 'JetBrains Mono', monospace;
+               word-break: break-all; margin-bottom: 8px; }
+.link-qr     { display: flex; align-items: center; gap: 10px; }
+
+/* INPUT */
+.inp {
+  width: 100%; padding: 9px 12px;
+  background: var(--bg); border: 1px solid var(--border);
+  border-radius: 8px; color: var(--text);
+  font-family: 'DM Sans', sans-serif; font-size: 12px;
+  outline: none; margin-bottom: 8px;
+}
+
+.inp:focus { border-color: var(--accent); }
+
+/* MAPA */
+#mapa-svg { width: 100%; height: auto; display: block; }
+
+.mapa-wrap {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 10px; overflow: hidden;
+  margin-bottom: 12px;
+}
+
+/* FUNIL */
+.funil-etapa { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+.funil-label { font-size: 11px; color: var(--muted); width: 110px; flex-shrink: 0; }
+.funil-barra-wrap { flex: 1; background: var(--border); border-radius: 4px; height: 8px; overflow: hidden; }
+.funil-barra { height: 100%; border-radius: 4px; transition: width 0.6s ease; }
+.funil-num   { font-size: 13px; font-weight: 700; width: 36px; text-align: right; }
+
+/* CONCORRENTES */
+.concorrente-card {
+  background: var(--card2);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--verm);
+  border-radius: 8px; padding: 12px;
+  margin-bottom: 8px;
+}
+
+.conc-header { display: flex; justify-content: space-between; margin-bottom: 8px; }
+.conc-nome   { font-size: 13px; font-weight: 600; color: var(--light); }
+.conc-bairro { font-size: 10px; color: var(--muted); }
+.conc-grid   { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 6px; font-size: 11px; color: var(--muted); }
+.conc-label  { display: block; font-size: 8px; letter-spacing: 1px; text-transform: uppercase; color: var(--muted); }
+.conc-fonte  { font-size: 10px; color: var(--muted); border-top: 1px solid var(--border); padding-top: 6px; margin-top: 6px; }
+
+/* IA */
+.ia-card {
+  display: flex; gap: 10px;
+  background: rgba(200,134,10,0.08);
+  border: 1px solid rgba(200,134,10,0.2);
+  border-radius: 8px; padding: 12px;
+  margin-bottom: 8px;
+}
+
+.ia-icone { font-size: 20px; flex-shrink: 0; }
+.ia-texto { font-size: 12px; color: var(--text); line-height: 1.7; }
+
+.ia-insight {
+  display: flex; gap: 10px;
+  background: rgba(232,64,64,0.08);
+  border: 1px solid rgba(232,64,64,0.2);
+  border-radius: 8px; padding: 12px;
+  font-size: 12px; color: var(--text); line-height: 1.7;
+}
+
+/* FEED */
+.feed-item {
+  display: flex; align-items: center; gap: 10px;
+  padding: 7px 0; border-bottom: 1px solid rgba(30,22,40,0.5);
+}
+
+.feed-icone { font-size: 18px; flex-shrink: 0; }
+.feed-info  { flex: 1; }
+.feed-ts    { font-size: 9px; color: var(--muted); font-family: 'JetBrains Mono', monospace; }
+
+/* BANCO */
+.banco-item {
+  display: flex; justify-content: space-between; align-items: center;
+  padding: 8px 0; border-bottom: 1px solid rgba(30,22,40,0.5);
+  font-size: 12px;
+}
+
+/* ORIGENS */
+.origem-row { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+.origem-label { font-size: 11px; color: var(--text); width: 80px; flex-shrink: 0; }
+.origem-count { font-size: 11px; font-weight: 700; color: var(--accent); width: 24px; }
+.origem-bar   { flex: 1; background: var(--border); border-radius: 2px; height: 4px; overflow: hidden; }
+
+/* SEGMENTOS */
+.seg-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.seg-card {
+  background: var(--card2); border: 1px solid var(--border);
+  border-radius: 8px; padding: 10px; text-align: center;
+}
+.seg-num   { font-size: 22px; font-weight: 700; }
+.seg-label { font-size: 10px; color: var(--muted); }
+
+/* VAZIO */
+.vazio { text-align: center; padding: 24px; color: var(--muted); font-size: 12px; }
+
+/* RODAPE */
+.adm-footer {
+  background: var(--card);
+  border-top: 1px solid var(--border);
+  padding: 4px 16px;
+  display: flex; justify-content: space-between; align-items: center;
+  flex-shrink: 0; font-size: 9px; color: var(--muted); font-family: 'JetBrains Mono', monospace;
+}
+
+.logo-img{max-width:260px;width:82%;height:auto;display:block;margin:0 auto 12px;object-fit:contain;}
+.brand-logo-img{max-width:190px;height:auto;display:block;}
+
+/* MENSAGENS PRONTAS (modulo isolado, mesma paleta) */
+.mp-label { display:block; font-size:9px; color:var(--muted); letter-spacing:1.5px; text-transform:uppercase; margin:6px 0 4px; }
+.mp-textarea { resize:vertical; min-height:90px; font-family:'DM Sans',sans-serif; line-height:1.45; padding:10px 12px; }
+.mp-preview-link { background:var(--card2); border:1px solid var(--border); border-radius:8px; padding:8px 10px; font-family:'JetBrains Mono',monospace; font-size:10px; color:var(--accent); word-break:break-all; margin-bottom:10px; }
+.mp-preview-msg  { background:var(--card2); border:1px solid var(--border); border-radius:8px; padding:10px 12px; font-size:12px; color:var(--text); white-space:pre-wrap; line-height:1.5; min-height:54px; margin-bottom:12px; }
+.mp-acoes { display:flex; gap:8px; flex-wrap:wrap; margin-top:4px; }
+.mp-btn { padding:9px 14px; font-size:11px; font-weight:700; }
+.mp-btn.mp-ok { background:rgba(61,186,110,0.15); border-color:rgba(61,186,110,0.5); color:var(--verde); }
+.mp-aviso { font-size:10px; color:var(--muted); line-height:1.55; margin-top:12px; padding-top:10px; border-top:1px solid var(--border); }
+
+/* ============================================================ */
+/* V11 — estilos dos novos módulos (vouchers/bairros/IA)        */
+/* (não altera nada acima, apenas adiciona)                     */
+/* ============================================================ */
+.v11-dia {
+  display: inline-flex; align-items: center; gap: 4px;
+  background: var(--card2); border: 1px solid var(--border);
+  border-radius: 6px; padding: 4px 9px;
+  font-size: 11px; color: var(--text); cursor: pointer;
+  user-select: none;
+}
+.v11-dia input { accent-color: var(--accent); margin: 0; }
+.v11-dia:hover { border-color: var(--accent); }
+
+/* ============================================================ */
+/* V13 — estilos do mapa real (Leaflet)                         */
+/* ============================================================ */
+.v13-pin-wrap { background:transparent; border:0; }
+.v13-pin {
+  width: 28px; height: 28px;
+  border-radius: 50%;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 14px;
+  border: 2px solid white;
+  box-shadow: 0 2px 6px rgba(0,0,0,.5);
+}
+.v13-unidade-wrap { background:transparent; border:0; }
+.v13-unidade-pin {
+  width: 42px; height: 42px;
+  border-radius: 50% 50% 50% 0;
+  transform: rotate(-45deg);
+  display: flex; align-items: center; justify-content: center;
+  border: 3px solid white;
+  box-shadow: 0 4px 10px rgba(0,0,0,.6);
+}
+.v13-unidade-pin div { transform: rotate(45deg); font-size: 16px; }
+.v13-cluster-wrap { background:transparent; border:0; }
+.v13-cluster {
+  width: 40px; height: 40px;
+  border-radius: 50%;
+  background: linear-gradient(135deg, #FFD35C, #DA9300);
+  color: #170702; font-weight: 900; font-size: 14px;
+  display: flex; align-items: center; justify-content: center;
+  border: 3px solid #170702;
+  box-shadow: 0 2px 8px rgba(0,0,0,.5);
+}
+.leaflet-popup-content-wrapper { border-radius: 8px; }
+.leaflet-popup-content { margin: 10px 12px; }
+</style>
+</head>
+<body>
+
+<!-- TELA LOGIN -->
+<div id="tela-login">
+  <div class="login-card">
+    <div class="login-logo">🍕</div>
+    <div class="login-titulo">Barros Intel</div>
+    <div class="login-sub">PAINEL OPERACIONAL</div>
+
+    <input
+      type="text"
+      id="usuario-input"
+      class="login-input"
+      placeholder="Usuário"
+      autocomplete="username"
+      autocorrect="off"
+      autocapitalize="none"
+      spellcheck="false"
+      data-lpignore="true"
+      style="margin-bottom:10px"
+    >
+    <input
+      type="password"
+      id="senha-input"
+      class="login-input"
+      placeholder="Senha"
+      autocomplete="current-password"
+      autocorrect="off"
+      autocapitalize="none"
+      spellcheck="false"
+      data-lpignore="true"
+    >
+    <button class="btn-login" onclick="tentarLogin()">Entrar</button>
+    <div id="login-erro"></div>
+    <div class="login-hint">
+      <strong>Acesso master:</strong> deixe usuário em branco e use a senha master.<br>
+      Outros usuários são gerenciados pelo painel.
+    </div>
+  </div>
+</div>
+
+<!-- TELA ADM -->
+<div id="tela-adm">
+
+  <!-- HEADER -->
+  <div class="adm-header">
+    <div class="adm-logo">
+      <div class="adm-logo-icone">🍕</div>
+      <div>
+        <div class="adm-logo-nome">
+          <span class="acento">Barros</span>
+          <span class="red"> Intel</span>
+        </div>
+        <div class="adm-logo-sub">PAINEL OPERACIONAL</div>
+      </div>
+    </div>
+    <div style="display:flex;align-items:center;gap:14px">
+      <div id="v14-header-user" style="display:flex;align-items:center;gap:8px"></div>
+      <div class="header-status">
+        <div class="dot-status" id="dot-banco"></div>
+        <span id="status-banco">Conectando...</span>
+      </div>
+      <button onclick="sairAdm()" style="background:rgba(232,64,64,0.1);border:1px solid #E84040;color:#E84040;padding:6px 14px;border-radius:8px;font-weight:700;font-size:12px;cursor:pointer">⎋ Sair</button>
+    </div>
+  </div>
+
+  <!-- NAV -->
+  <div class="adm-nav" id="adm-nav">
+    <button class="nav-btn ativo" data-perfil="super,gerente" onclick="mudarAba('mapa-real')">📍 Mapa Real</button>
+    <button class="nav-btn" data-perfil="super,gerente" onclick="mudarAba('overview')">📊 Visão Geral</button>
+    <button class="nav-btn" data-perfil="super" onclick="mudarAba('mapa')">🗺️ Mapa Estratégico</button>
+    <button class="nav-btn" data-perfil="super,gerente" onclick="mudarAba('funil')">📈 Funil</button>
+    <button class="nav-btn" data-perfil="super,gerente" onclick="mudarAba('clientes')">👤 Clientes</button>
+    <button class="nav-btn" data-perfil="super,gerente" onclick="mudarAba('campanhas')">🎯 Campanhas</button>
+    <button class="nav-btn" data-perfil="super" onclick="mudarAba('links')">🔗 Links</button>
+    <button class="nav-btn" data-perfil="super" onclick="mudarAba('concorrentes')">🔥 Concorrência</button>
+    <button class="nav-btn" data-perfil="super,gerente" onclick="mudarAba('ia')">🧠 IA</button>
+    <button class="nav-btn" data-perfil="super" onclick="mudarAba('banco')">⚙️ Banco</button>
+    <button class="nav-btn" data-perfil="super,gerente" onclick="mudarAba('feed')">📡 Feed</button>
+    <button class="nav-btn" data-perfil="super" onclick="mudarAba('mensagens')">✉️ Mensagens Prontas</button>
+    <button class="nav-btn" data-perfil="super,gerente" onclick="mudarAba('vouchers')">🎟️ Vouchers</button>
+    <button class="nav-btn" data-perfil="super,gerente" onclick="mudarAba('validar')">✅ Validar Voucher</button>
+    <button class="nav-btn" data-perfil="super,gerente" onclick="mudarAba('bairros')">🏘️ Bairros</button>
+    <button class="nav-btn" data-perfil="super,gerente" onclick="mudarAba('camp-horario')">⏰ Campanhas Horário</button>
+    <button class="nav-btn" data-perfil="super,gerente" onclick="mudarAba('sugestoes-ia')">🧠 Sugestões IA</button>
+    <button class="nav-btn" data-perfil="super,gerente" onclick="mudarAba('leads-fb')">📘 Leads Facebook</button>
+    <button class="nav-btn" data-perfil="super,gerente" onclick="mudarAba('gerente')" id="nav-gerente" style="background:rgba(200,134,10,0.12);border-color:#C8860A">👔 Painel do Gerente</button>
+    <button class="nav-btn" data-perfil="super" onclick="mudarAba('usuarios')">🔐 Usuários</button>
+    <button class="nav-btn" data-perfil="super" onclick="mudarAba('auditoria')">📜 Auditoria</button>
+  </div>
+
+  <!-- CORPO -->
+  <div class="adm-body">
+
+    <!-- ABA OVERVIEW -->
+    <div class="aba-conteudo" id="aba-overview">
+
+      <!-- KPIs principais -->
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">Total Clientes</div>
+          <div class="kpi-valor" id="kpi-total" style="color:var(--accent)">0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Novos</div>
+          <div class="kpi-valor" id="kpi-novos" style="color:var(--verde)">0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Recorrentes</div>
+          <div class="kpi-valor" id="kpi-recorr" style="color:var(--amarela)">0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Anonimos</div>
+          <div class="kpi-valor" id="kpi-anonimos" style="color:#4DA6FF">0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Msg Pendentes</div>
+          <div class="kpi-valor" id="kpi-pendentes" style="color:var(--amarela)">0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Msg Enviadas</div>
+          <div class="kpi-valor" id="kpi-enviados" style="color:var(--verde)">0</div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <!-- Segmentos -->
+        <div class="section">
+          <div class="section-titulo">Segmentos</div>
+          <div class="seg-grid">
+            <div class="seg-card">
+              <div class="seg-num" id="seg-promo" style="color:var(--amarela)">0</div>
+              <div class="seg-label">🎯 Promocao</div>
+            </div>
+            <div class="seg-card">
+              <div class="seg-num" id="seg-comod" style="color:var(--verde)">0</div>
+              <div class="seg-label">🛵 Comodidade</div>
+            </div>
+            <div class="seg-card">
+              <div class="seg-num" id="seg-confort" style="color:var(--accent)">0</div>
+              <div class="seg-label">🪑 Conforto</div>
+            </div>
+            <div class="seg-card">
+              <div class="seg-num" id="seg-curioso" style="color:#4DA6FF">0</div>
+              <div class="seg-label">👁️ Curiosos</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Origens -->
+        <div class="section">
+          <div class="section-titulo">Origens de Captacao</div>
+          <div id="lista-origens"><div class="vazio">Aguardando dados...</div></div>
+        </div>
+      </div>
+
+      <!-- Insights IA resumo -->
+      <div class="section">
+        <div class="section-titulo">Insights Rapidos IA</div>
+        <div id="ia-insights-resumo" style="font-size:12px;color:var(--muted)">
+          Aguardando dados suficientes...
+        </div>
+      </div>
+
+    </div>
+
+    <!-- ABA MAPA -->
+    <div class="aba-conteudo" id="aba-mapa">
+      <div class="mapa-wrap">
+        <svg id="mapa-svg" viewBox="0 0 600 420">
+          <defs>
+            <radialGradient id="mbg" cx="40%" cy="45%" r="70%">
+              <stop offset="0%" stop-color="#1A0E05"/>
+              <stop offset="100%" stop-color="#070408"/>
+            </radialGradient>
+            <filter id="mblur"><feGaussianBlur stdDeviation="6"/></filter>
+          </defs>
+          <rect width="600" height="420" fill="url(#mbg)"/>
+          <!-- Grade -->
+          <line x1="0" y1="52" x2="600" y2="52" stroke="#1E1010" stroke-width="0.4"/>
+          <line x1="0" y1="105" x2="600" y2="105" stroke="#1E1010" stroke-width="0.4"/>
+          <line x1="0" y1="157" x2="600" y2="157" stroke="#1E1010" stroke-width="0.4"/>
+          <line x1="0" y1="210" x2="600" y2="210" stroke="#1E1010" stroke-width="0.4"/>
+          <line x1="0" y1="262" x2="600" y2="262" stroke="#1E1010" stroke-width="0.4"/>
+          <line x1="0" y1="315" x2="600" y2="315" stroke="#1E1010" stroke-width="0.4"/>
+          <line x1="0" y1="367" x2="600" y2="367" stroke="#1E1010" stroke-width="0.4"/>
+          <!-- Rua principal -->
+          <path d="M 0 185 Q 180 168 600 151" stroke="#7A5230" stroke-width="2" fill="none" opacity="0.15"/>
+          <path d="M 132 0 Q 144 210 162 420" stroke="#5C3D1E" stroke-width="3" fill="none" opacity="0.08"/>
+          <!-- Zonas Av. Brasil (ponto aprox no SVG: lat -8.2835 lng -35.9753) -->
+          <circle cx="192" cy="196" r="55" fill="#C8860A" fill-opacity="0.07" stroke="#C8860A" stroke-width="1.2" opacity="0.5"/>
+          <circle cx="192" cy="196" r="110" fill="none" stroke="#C8860A" stroke-width="0.6" stroke-dasharray="5 4" opacity="0.2"/>
+          <circle cx="192" cy="196" r="10" fill="#C8860A" opacity="0.9" stroke="#FFF8EC" stroke-width="1.2"/>
+          <text x="192" y="200" text-anchor="middle" font-size="10">🍕</text>
+          <rect x="206" y="178" width="84" height="24" rx="4" fill="#07040A" stroke="#C8860A" stroke-width="0.8" opacity="0.95"/>
+          <text x="212" y="189" fill="#C8860A" font-size="8" font-family="Georgia,serif" font-weight="700">Av. Brasil</text>
+          <text x="212" y="199" fill="#6B5A3E" font-size="6" font-family="monospace">3km · 6km</text>
+          <!-- Zonas Av. Caruaru (aprox: lat -8.2760 lng -35.9680) -->
+          <circle cx="234" cy="157" r="55" fill="#C84A2A" fill-opacity="0.07" stroke="#C84A2A" stroke-width="1.2" opacity="0.5"/>
+          <circle cx="234" cy="157" r="110" fill="none" stroke="#C84A2A" stroke-width="0.6" stroke-dasharray="5 4" opacity="0.2"/>
+          <circle cx="234" cy="157" r="10" fill="#C84A2A" opacity="0.9" stroke="#FFF8EC" stroke-width="1.2"/>
+          <text x="234" y="161" text-anchor="middle" font-size="10">🍕</text>
+          <rect x="248" y="139" width="94" height="24" rx="4" fill="#07040A" stroke="#C84A2A" stroke-width="0.8" opacity="0.95"/>
+          <text x="254" y="150" fill="#C84A2A" font-size="8" font-family="Georgia,serif" font-weight="700">Av. Caruaru</text>
+          <text x="254" y="160" fill="#6B5A3E" font-size="6" font-family="monospace">3km · 6km</text>
+          <!-- Legenda -->
+          <g transform="translate(8,330)">
+            <rect width="116" height="82" rx="4" fill="#07040Add" stroke="#1E1628" stroke-width="0.8"/>
+            <text x="8" y="13" fill="#6B5A3E" font-size="7" font-family="monospace" font-weight="700">MAPA TERRITORIAL</text>
+            <circle cx="12" cy="27" r="4" fill="#3DBA6E"/>
+            <text x="20" y="30.5" fill="#6B5A3E" font-size="7" font-family="monospace">Dominio ≤3km</text>
+            <circle cx="12" cy="42" r="4" fill="#E8C23A"/>
+            <text x="20" y="45.5" fill="#6B5A3E" font-size="7" font-family="monospace">Disputa 3-6km</text>
+            <circle cx="12" cy="57" r="4" fill="#E84040"/>
+            <text x="20" y="60.5" fill="#6B5A3E" font-size="7" font-family="monospace">Limite &gt;6km</text>
+            <circle cx="12" cy="72" r="3.5" fill="#4DA6FF" opacity="0.45" stroke-dasharray="2 2" stroke="#4DA6FF" stroke-width="0.5"/>
+            <text x="20" y="75.5" fill="#6B5A3E" font-size="7" font-family="monospace">Anonimo</text>
+          </g>
+          <!-- Bussola -->
+          <g transform="translate(580,20)">
+            <circle r="10" fill="#07040A" stroke="#1E1628" stroke-width="0.8"/>
+            <text text-anchor="middle" y="-2" fill="#C8860A" font-size="7" font-weight="700">N</text>
+            <text text-anchor="middle" y="7" fill="#6B5A3E" font-size="6">↑</text>
+          </g>
+          <!-- Grupo de pontos dinamicos -->
+          <g id="g-pontos"></g>
+        </svg>
+      </div>
+      <div style="font-size:10px;color:var(--muted);text-align:center">
+        🟢 <span id="mapa-count-ident">0</span> identificados ·
+        🔵 0 anonimos com GPS ·
+        🔴 <span id="mapa-count-conc">0</span> concorrentes
+      </div>
+    </div>
+
+    <!-- ABA FUNIL -->
+    <div class="aba-conteudo" id="aba-funil">
+      <div class="section">
+        <div class="section-titulo">Funil de Conversao</div>
+        <div id="funil-etapas"></div>
+      </div>
+      <div class="section">
+        <div class="section-titulo">Taxa de Conversao</div>
+        <div id="ia-insights" style="font-size:12px"></div>
+      </div>
+    </div>
+
+    <!-- ABA CLIENTES -->
+    <div class="aba-conteudo" id="aba-clientes">
+      <div style="display:flex;gap:8px;margin-bottom:12px;align-items:center">
+        <select id="filtro-clientes" class="inp" style="width:auto;margin-bottom:0" onchange="filtrarClientes()">
+          <option value="todos">Todos os clientes</option>
+          <option value="novo">Novos</option>
+          <option value="recorrente">Recorrentes</option>
+          <option value="promocao">Segmento: Promocao</option>
+          <option value="comodidade">Segmento: Comodidade</option>
+          <option value="conforto">Segmento: Conforto</option>
+          <option value="curioso">Segmento: Curioso</option>
+        </select>
+        <button class="btn-sm btn-disparar" onclick="exportarCSV()">📥 Exportar CSV</button>
+      </div>
+      <div id="lista-clientes"><div class="vazio">Carregando clientes...</div></div>
+    </div>
+
+    <!-- ABA CAMPANHAS -->
+    <div class="aba-conteudo" id="aba-campanhas">
+      <div class="section" style="margin-bottom:12px">
+        <div class="section-titulo">
+          Grupos de Segmento
+          <span style="font-size:9px;color:var(--muted)">Disparo via WhatsApp API necessario</span>
+        </div>
+        <div id="campanhas-grupos"></div>
+      </div>
+    </div>
+
+    <!-- ABA LINKS -->
+    <div class="aba-conteudo" id="aba-links">
+      <div class="section" style="margin-bottom:12px">
+        <div class="section-titulo">Gerar Links Rastreaveis</div>
+        <label style="font-size:10px;color:var(--muted);letter-spacing:1px;display:block;margin-bottom:4px">NOME DA CAMPANHA</label>
+        <input type="text" id="input-campanha" class="inp" placeholder="Ex: janeiro-2025, lancamento-pizza" value="geral">
+        <button class="btn-sm btn-disparar" onclick="gerarTodosLinks()" style="width:100%;padding:10px;font-size:12px;margin-top:4px">
+          🔗 Gerar todos os links
+        </button>
+      </div>
+      <div id="links-gerados"></div>
+    </div>
+
+    <!-- ABA CONCORRENTES -->
+    <div class="aba-conteudo" id="aba-concorrentes">
+
+      <!-- Formulario -->
+      <div class="section" style="margin-bottom:12px">
+        <div class="section-titulo">Cadastrar Concorrente</div>
+        <div class="grid-2">
+          <input type="text" id="conc-nome"      class="inp" placeholder="Nome do concorrente">
+          <input type="text" id="conc-bairro"    class="inp" placeholder="Bairro">
+          <input type="text" id="conc-canal"     class="inp" placeholder="Canal forte (ex: iFood)">
+          <input type="text" id="conc-movimento" class="inp" placeholder="Movimento estimado">
+          <input type="text" id="conc-preco"     class="inp" placeholder="Preco/promocao observada">
+          <input type="text" id="conc-acao"      class="inp" placeholder="Acao observada">
+        </div>
+        <input type="text" id="conc-fonte" class="inp" placeholder="Fonte da informacao">
+        <button class="btn-sm btn-disparar" onclick="adicionarConcorrente()" style="width:100%;padding:10px;font-size:12px">
+          + Adicionar concorrente
+        </button>
+      </div>
+
+      <!-- Ranking IA -->
+      <div class="section" style="margin-bottom:12px;border-left:3px solid var(--verm)">
+        <div class="section-titulo">Ranking · Analise IA</div>
+        <div id="ranking-concorrentes"><div class="vazio">Cadastre concorrentes para ver o ranking.</div></div>
+      </div>
+
+      <!-- Lista -->
+      <div class="section">
+        <div class="section-titulo">Concorrentes Cadastrados</div>
+        <div id="lista-concorrentes"><div class="vazio">Nenhum concorrente cadastrado.</div></div>
+      </div>
+    </div>
+
+    <!-- ABA IA -->
+    <div class="aba-conteudo" id="aba-ia">
+      <div class="section">
+        <div class="section-titulo">Insights IA Local</div>
+        <div id="ia-insights"><div class="vazio">Aguardando dados suficientes para gerar insights.</div></div>
+      </div>
+      <div class="section" style="border-left:3px solid var(--accent);background:rgba(200,134,10,0.05)">
+        <div class="section-titulo">Como evoluir a IA</div>
+        <div style="font-size:11px;color:var(--muted);line-height:1.8">
+          • Conecte a <strong style="color:var(--text)">Gemini API</strong> para analise de sentimento das mensagens<br>
+          • Conecte ao <strong style="color:var(--text)">n8n</strong> para automacao dos disparos<br>
+          • Adicione historico de pedidos para calcular LTV por cliente<br>
+          • Integre com iFood API para cruzar dados de pedido com cadastro
+        </div>
+      </div>
+    </div>
+
+    <!-- ABA BANCO -->
+    <div class="aba-conteudo" id="aba-banco">
+      <div class="section">
+        <div class="section-titulo">Status das Colecoes Firebase</div>
+        <div class="banco-item">
+          <span>clientes</span>
+          <span id="kpi-total2" style="color:var(--accent);font-weight:700">—</span>
+        </div>
+        <div class="banco-item">
+          <span>interesse_anonimo</span>
+          <span id="kpi-anonimos2" style="color:#4DA6FF;font-weight:700">—</span>
+        </div>
+        <div class="banco-item">
+          <span>concorrentes</span>
+          <span style="color:var(--verm);font-weight:700" id="banco-conc">—</span>
+        </div>
+        <div class="banco-item">
+          <span>Status conexao</span>
+          <span id="banco-status-txt" style="color:var(--amarela)">Verificando...</span>
+        </div>
+      </div>
+
+      <div class="section" style="border-left:3px solid var(--accent)">
+        <div class="section-titulo">Configuracao WhatsApp API</div>
+        <div style="font-size:11px;color:var(--muted);line-height:1.9">
+          <strong style="color:var(--text)">Evolution API (self-hosted):</strong><br>
+          • Instale via Docker: <code style="color:#79c0ff">docker run -p 8080:8080 atendai/evolution-api</code><br>
+          • Crie instancia: barros-pizzaria<br>
+          • Escaneie QR Code com o WhatsApp da pizzaria<br>
+          • Insira URL e API Key no codigo<br><br>
+          <strong style="color:var(--text)">Meta WhatsApp Cloud API (oficial):</strong><br>
+          • Acesse business.facebook.com<br>
+          • Crie app → WhatsApp → obtenha Phone ID e Token<br>
+          • Submeta template de mensagem para aprovacao<br>
+          • Insira credenciais no codigo index.html e admin.html
+        </div>
+      </div>
+
+      <div class="section">
+        <div class="section-titulo">Colecoes do Firestore</div>
+        <div style="font-size:11px;color:var(--muted);line-height:1.9">
+          <strong style="color:var(--text)">clientes/</strong> — nome, whatsapp, origem, campanha, segmento, tipo, GPS, statusMensagem<br>
+          <strong style="color:var(--text)">interesse_anonimo/</strong> — sessaoId, tipoEvento, origem, GPS, dataISO<br>
+          <strong style="color:var(--text)">concorrentes/</strong> — nome, bairro, canalForte, acaoObservada<br>
+          <strong style="color:var(--text)">acessos/</strong> — retornos de clientes ja cadastrados
+        </div>
+      </div>
+    </div>
+
+    <!-- ABA FEED -->
+    <div class="aba-conteudo" id="aba-feed">
+      <div class="section">
+        <div class="section-titulo">Feed em Tempo Real <span style="font-size:9px">(anonimos + cadastros)</span></div>
+        <div id="feed-lista"><div class="vazio">Aguardando eventos...</div></div>
+      </div>
+    </div>
+
+    <!-- ABA MENSAGENS PRONTAS -->
+    <div class="aba-conteudo" id="aba-mensagens">
+      <div class="section" style="margin-bottom:12px">
+        <div class="section-titulo">
+          Mensagens Prontas
+          <span style="font-size:9px;color:var(--muted)">Gera mensagem + link rastreavel</span>
+        </div>
+
+        <label class="mp-label">NOME DA CAMPANHA</label>
+        <input type="text" id="mp-campanha" class="inp" placeholder="Ex: promocao_pizza, lancamento_calabresa" oninput="mpAtualizarPreview()">
+
+        <label class="mp-label">ORIGEM</label>
+        <input type="text" id="mp-origem" class="inp" placeholder="Ex: whatsapp, instagram, ifood" value="whatsapp" oninput="mpAtualizarPreview()">
+
+        <label class="mp-label">TEXTO DA MENSAGEM</label>
+        <textarea id="mp-texto" class="inp mp-textarea" rows="5" placeholder="Ex: Ola! Hoje na Pizzaria Barros tem promocao de pizza grande por R$39,90. Cadastre-se e garanta o seu cupom." oninput="mpAtualizarPreview()"></textarea>
+
+        <label class="mp-label">LINK DE CADASTRO (gerado automaticamente)</label>
+        <div class="mp-preview-link" id="mp-link-preview">—</div>
+
+        <label class="mp-label">MENSAGEM FINAL (pronta para enviar)</label>
+        <div class="mp-preview-msg" id="mp-mensagem-preview">—</div>
+
+        <div class="mp-acoes">
+          <button class="btn-sm btn-disparar mp-btn" id="mp-btn-copiar" onclick="mpCopiarMensagem()">📋 Copiar mensagem</button>
+          <button class="btn-sm btn-wpp mp-btn" id="mp-btn-abrir" onclick="mpAbrirWhatsApp()">💬 Abrir WhatsApp</button>
+        </div>
+
+        <div class="mp-aviso">
+          O sistema apenas gera, copia e abre o WhatsApp com a mensagem pronta. Nenhum disparo automatico e feito.
+        </div>
+      </div>
+    </div>
+
+    <!-- ============================================== -->
+    <!-- V11 — NOVAS ABAS (vouchers/validar/bairros/...) -->
+    <!-- ============================================== -->
+
+    <!-- ABA VOUCHERS -->
+    <div class="aba-conteudo" id="aba-vouchers">
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">Total Vouchers</div>
+          <div class="kpi-valor" id="v11-kpi-vouchers-total" style="color:var(--accent)">0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Ativos</div>
+          <div class="kpi-valor" id="v11-kpi-vouchers-ativos" style="color:var(--verde)">0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Usados</div>
+          <div class="kpi-valor" id="v11-kpi-vouchers-usados" style="color:var(--accent)">0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Expirados</div>
+          <div class="kpi-valor" id="v11-kpi-vouchers-expirados" style="color:var(--verm)">0</div>
+        </div>
+      </div>
+      <div class="section">
+        <div class="section-titulo">
+          Vouchers emitidos
+          <span style="font-size:9px;color:var(--muted)">(últimos 80, ordenados por data)</span>
+        </div>
+        <div id="v11-voucher-lista"><div class="vazio">Aguardando dados...</div></div>
+      </div>
+    </div>
+
+    <!-- ABA VALIDAR VOUCHER -->
+    <div class="aba-conteudo" id="aba-validar">
+      <div class="section">
+        <div class="section-titulo">Validar Voucher</div>
+        <div style="font-size:11px;color:var(--muted);margin-bottom:10px;line-height:1.5">
+          Busque o voucher por <strong style="color:var(--text)">telefone</strong>, <strong style="color:var(--text)">nome</strong> ou <strong style="color:var(--text)">código</strong>.<br>
+          Vouchers só podem ser validados em <strong style="color:var(--accent)">segunda, terça e quarta</strong>.
+        </div>
+        <div style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap">
+          <input id="v11-validar-busca" class="inp" placeholder="Telefone, nome ou código BV-..." style="flex:1;min-width:160px" oninput="v11BuscarVoucher()">
+          <button class="btn-sm btn-disparar" onclick="v11BuscarVoucher()">🔍 Buscar</button>
+        </div>
+        <div id="v11-validar-resultado"><div class="vazio">Digite algo para buscar.</div></div>
+      </div>
+    </div>
+
+    <!-- ABA BAIRROS -->
+    <div class="aba-conteudo" id="aba-bairros">
+      <div class="section">
+        <div class="section-titulo">Cadastrar bairro</div>
+        <div style="display:grid;grid-template-columns:1fr 120px auto;gap:8px;align-items:center">
+          <input id="v11-bairro-nome" class="inp" placeholder="Nome do bairro (ex: Boa Vista)">
+          <input id="v11-bairro-taxa" class="inp" type="text" inputmode="decimal" placeholder="Taxa R$">
+          <button class="btn-sm btn-disparar" onclick="v11AdicionarBairro()">+ Adicionar</button>
+        </div>
+        <div style="font-size:10px;color:var(--muted);margin-top:8px;line-height:1.5">
+          Quando uma campanha de "50% entrega" estiver ativa, a taxa com desconto e o valor economizado serão exibidos automaticamente.
+        </div>
+      </div>
+      <div class="section">
+        <div class="section-titulo">Bairros cadastrados</div>
+        <div id="v11-bairros-lista"><div class="vazio">Nenhum bairro cadastrado.</div></div>
+      </div>
+    </div>
+
+    <!-- ABA CAMPANHAS HORÁRIO -->
+    <div class="aba-conteudo" id="aba-camp-horario">
+      <div class="section">
+        <div class="section-titulo">Nova campanha por dia/horário</div>
+        <label class="mp-label">NOME</label>
+        <input id="v11-camp-nome" class="inp" placeholder="Ex: Boost segunda-feira">
+
+        <label class="mp-label">DIAS DA SEMANA</label>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">
+          <label class="v11-dia"><input type="checkbox" data-dia="0"> Dom</label>
+          <label class="v11-dia"><input type="checkbox" data-dia="1"> Seg</label>
+          <label class="v11-dia"><input type="checkbox" data-dia="2"> Ter</label>
+          <label class="v11-dia"><input type="checkbox" data-dia="3"> Qua</label>
+          <label class="v11-dia"><input type="checkbox" data-dia="4"> Qui</label>
+          <label class="v11-dia"><input type="checkbox" data-dia="5"> Sex</label>
+          <label class="v11-dia"><input type="checkbox" data-dia="6"> Sab</label>
+        </div>
+
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+          <div>
+            <label class="mp-label">HORÁRIO INÍCIO</label>
+            <input id="v11-camp-inicio" class="inp" placeholder="18:00">
+          </div>
+          <div>
+            <label class="mp-label">HORÁRIO FIM</label>
+            <input id="v11-camp-fim" class="inp" placeholder="20:00">
+          </div>
+        </div>
+
+        <label class="mp-label">TIPO DE BENEFÍCIO</label>
+        <input id="v11-camp-tipo" class="inp" placeholder="Ex: 50% entrega / grátis / desconto produto">
+
+        <label class="mp-label">BAIRROS (separados por vírgula, opcional)</label>
+        <input id="v11-camp-bairros" class="inp" placeholder="Ex: Boa Vista, Universitário">
+
+        <button class="btn-sm btn-disparar" style="margin-top:10px" onclick="v11AdicionarCampanha()">+ Criar campanha</button>
+        <div style="font-size:10px;color:var(--muted);margin-top:8px;line-height:1.5">
+          A campanha ativa-se automaticamente nos dias e horários definidos. Fora desse intervalo, fica em standby.
+        </div>
+      </div>
+      <div class="section">
+        <div class="section-titulo">Campanhas cadastradas</div>
+        <div id="v11-camp-horario-lista"><div class="vazio">Nenhuma campanha cadastrada.</div></div>
+      </div>
+    </div>
+
+    <!-- ABA SUGESTÕES IA -->
+    <div class="aba-conteudo" id="aba-sugestoes-ia">
+      <div class="section" style="border-left:3px solid var(--accent);background:rgba(200,134,10,0.05)">
+        <div class="section-titulo">🧠 Sugestões da IA</div>
+        <div style="font-size:11px;color:var(--muted);line-height:1.55;margin-bottom:8px">
+          A IA analisa volume por horário, volume por bairro, uso de vouchers e dias com baixo movimento.
+          <strong style="color:var(--text)">Ela apenas sugere — você decide ativar ou ignorar.</strong>
+        </div>
+      </div>
+      <div id="v11-ia-lista"><div class="vazio">Aguardando dados...</div></div>
+    </div>
+
+    <!-- ============================================== -->
+    <!-- V12 — ABA LEADS FACEBOOK                       -->
+    <!-- ============================================== -->
+    <div class="aba-conteudo" id="aba-leads-fb">
+
+      <!-- KPIs -->
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">Total Leads</div>
+          <div class="kpi-valor" id="v12-kpi-total" style="color:#1877F2">0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Novos</div>
+          <div class="kpi-valor" id="v12-kpi-novos" style="color:#4DA6FF">0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Em atendimento</div>
+          <div class="kpi-valor" id="v12-kpi-atend" style="color:var(--amarela)">0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Convertidos</div>
+          <div class="kpi-valor" id="v12-kpi-convertidos" style="color:var(--verde)">0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Perdidos</div>
+          <div class="kpi-valor" id="v12-kpi-perdidos" style="color:var(--verm)">0</div>
+        </div>
+      </div>
+
+      <!-- Form de criação manual -->
+      <div class="section">
+        <div class="section-titulo">Captar lead do Facebook</div>
+        <div style="font-size:11px;color:var(--muted);margin-bottom:10px;line-height:1.5">
+          Preencha os dados que tiver em mãos. Se já existir cliente com o mesmo telefone, o lead é
+          <strong style="color:var(--text)">vinculado automaticamente</strong> sem duplicar registro.
+        </div>
+
+        <label class="mp-label">NOME *</label>
+        <input id="v12-novo-nome" class="inp" placeholder="Nome do contato">
+
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+          <div>
+            <label class="mp-label">TELEFONE (opcional)</label>
+            <input id="v12-novo-telefone" class="inp" inputmode="numeric"
+              oninput="this.value=this.value.replace(/[^0-9]/g,'')" maxlength="11"
+              placeholder="DDD + número">
+          </div>
+          <div>
+            <label class="mp-label">CAMPANHA (opcional)</label>
+            <input id="v12-novo-campanha" class="inp" placeholder="Ex: anuncio_familia_outubro">
+          </div>
+        </div>
+
+        <label class="mp-label">PERFIL FACEBOOK (link ou identificador)</label>
+        <input id="v12-novo-perfil" class="inp" placeholder="Ex: facebook.com/joaosilva ou @joaosilva">
+
+        <label class="mp-label">OBSERVAÇÃO</label>
+        <textarea id="v12-novo-obs" class="inp mp-textarea" rows="3"
+          placeholder="Ex: chegou pelo Messenger, perguntou sobre pizza família..."></textarea>
+
+        <button class="btn-sm btn-disparar" style="margin-top:10px" onclick="v12CriarLead()">
+          + CAPTAR LEAD
+        </button>
+
+        <div style="font-size:10px;color:var(--muted);margin-top:10px;line-height:1.5">
+          Sem telefone: cria lead provisório. Quando o telefone for adicionado depois, o sistema unifica automaticamente com cliente existente, se houver.
+        </div>
+      </div>
+
+      <!-- Lista de leads -->
+      <div class="section">
+        <div class="section-titulo" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+          <span>Leads captados</span>
+          <select id="v12-filtro" class="inp" style="width:auto;margin:0;padding:4px 8px" onchange="v12FiltrarLeads()">
+            <option value="todos">Todos</option>
+            <option value="novo">Novos</option>
+            <option value="em_atendimento">Em atendimento</option>
+            <option value="convertido">Convertidos</option>
+            <option value="perdido">Perdidos</option>
+            <option value="sem_telefone">Sem telefone</option>
+            <option value="com_telefone">Com telefone</option>
+            <option value="vinculados">Vinculados a cliente</option>
+          </select>
+        </div>
+        <div id="v12-leads-lista"><div class="vazio">Nenhum lead captado ainda.</div></div>
+      </div>
+
+    </div>
+
+    <!-- ============================================== -->
+    <!-- V13 — ABA MAPA REAL                            -->
+    <!-- ============================================== -->
+    <div class="aba-conteudo" id="aba-mapa-real">
+
+      <!-- KPIs de acessos -->
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">Clientes únicos</div>
+          <div class="kpi-valor" id="v13-stats-clientes" style="color:var(--verde)">0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Total de acessos</div>
+          <div class="kpi-valor" id="v13-stats-acessos" style="color:var(--accent)">0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Ativos (7 dias)</div>
+          <div class="kpi-valor" id="v13-stats-recentes" style="color:#4DA6FF">0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Acessos / cliente</div>
+          <div class="kpi-valor" id="v13-stats-media" style="color:var(--amarela)">0</div>
+        </div>
+      </div>
+
+      <div class="section">
+        <div class="section-titulo" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+          <span>Mapa territorial — Caruaru/PE</span>
+          <div style="display:flex;gap:6px;align-items:center">
+            <select id="v13-mapa-filtro" class="inp" style="width:auto;margin:0;padding:4px 8px" onchange="v13FiltrarMapa()">
+              <option value="todos">Todos os pontos</option>
+              <option value="clientes">Só clientes</option>
+              <option value="anonimos">Só anônimos</option>
+              <option value="concorrentes">Só concorrentes</option>
+            </select>
+            <button class="btn-sm" onclick="v13CentralizarMapa()">🎯 Centralizar</button>
+          </div>
+        </div>
+        <div style="font-size:11px;color:var(--muted);margin-bottom:8px">
+          <span id="v13-mapa-contador">—</span>
+          · <span id="v13-mapa-status" style="color:var(--amarela)"></span>
+        </div>
+        <div id="v13-mapa-real" style="height:520px;width:100%;border-radius:10px;overflow:hidden;border:1px solid var(--border);background:#0F0C14"></div>
+        <div style="font-size:10px;color:var(--muted);margin-top:8px;line-height:1.5">
+          🍕 Pinos amarelo/laranja = unidades da pizzaria · 👤 verde = clientes · 👁 azul = anônimos · 🏪 vermelho = concorrentes<br>
+          Clique em um cluster (●) para ver os pontos agrupados. Clique em um pino para ver detalhes.
+        </div>
+      </div>
+
+      <!-- Unidades + telefone -->
+      <div class="section">
+        <div class="section-titulo">Unidades cadastradas</div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px">
+          <div class="cliente-card" style="border-left:3px solid #C8860A">
+            <div class="cliente-nome">🍕 Pizzaria Barros — Av. Brasil</div>
+            <div class="cliente-fone" style="font-family:'JetBrains Mono',monospace">+55 81 99791-4845</div>
+            <a href="https://wa.me/5581997914845" target="_blank" class="btn-sm btn-wpp" style="display:inline-block;margin-top:6px;text-decoration:none">💬 Abrir WhatsApp</a>
+          </div>
+          <div class="cliente-card" style="border-left:3px solid #C84A2A">
+            <div class="cliente-nome">🍕 Pizzaria Barros — Av. Caruaru</div>
+            <div class="cliente-fone" style="font-family:'JetBrains Mono',monospace">+55 81 97100-4885</div>
+            <a href="https://wa.me/5581971004885" target="_blank" class="btn-sm btn-wpp" style="display:inline-block;margin-top:6px;text-decoration:none">💬 Abrir WhatsApp</a>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ============================================== -->
+    <!-- V14 — ABA PAINEL DO GERENTE                    -->
+    <!-- ============================================== -->
+    <div class="aba-conteudo" id="aba-gerente">
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">Vouchers Ativos</div>
+          <div class="kpi-valor" id="v14-ger-vouchers-ativos" style="color:var(--verde)">0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Usados Hoje</div>
+          <div class="kpi-valor" id="v14-ger-vouchers-usados" style="color:var(--accent)">0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Clientes Captados Hoje</div>
+          <div class="kpi-valor" id="v14-ger-clientes-hoje" style="color:#4DA6FF">0</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Campanhas Ativas Agora</div>
+          <div class="kpi-valor" id="v14-ger-camps-ativas" style="color:var(--amarela)">0</div>
+        </div>
+      </div>
+
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px">
+        <div class="section">
+          <div class="section-titulo">🟢 Campanhas em vigor</div>
+          <div id="v14-ger-camps-lista"><div class="vazio">—</div></div>
+        </div>
+        <div class="section">
+          <div class="section-titulo">📍 Top 5 bairros</div>
+          <div id="v14-ger-bairros"><div class="vazio">—</div></div>
+        </div>
+        <div class="section">
+          <div class="section-titulo">🧠 Sugestões da IA</div>
+          <div id="v14-ger-sugestoes"><div class="vazio">—</div></div>
+        </div>
+        <div class="section">
+          <div class="section-titulo">📘 Últimos leads Facebook</div>
+          <div id="v14-ger-leads"><div class="vazio">—</div></div>
+        </div>
+      </div>
+
+      <div class="section" style="margin-top:12px">
+        <div class="section-titulo">📝 Registrar observação operacional</div>
+        <textarea id="v14-ger-obs" class="inp mp-textarea" rows="3" placeholder="Ex: notei que a campanha das segundas tem reduzido nas últimas 2 semanas..."></textarea>
+        <button class="btn-sm btn-disparar" style="margin-top:8px" onclick="v14RegistrarObservacao()">Registrar observação</button>
+        <div style="font-size:10px;color:var(--muted);margin-top:6px">A observação fica registrada no log de auditoria com seu nome e horário.</div>
+      </div>
+
+      <div class="section" style="margin-top:12px">
+        <div class="section-titulo">⚡ Ações rápidas</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn-sm btn-disparar" onclick="mudarAba('validar')">✅ Validar voucher</button>
+          <button class="btn-sm" onclick="mudarAba('mapa-real')">📍 Ver mapa</button>
+          <button class="btn-sm" onclick="mudarAba('leads-fb')">📘 Atender leads</button>
+          <button class="btn-sm" onclick="mudarAba('camp-horario')">⏰ Gerenciar campanhas</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ============================================== -->
+    <!-- V14 — ABA USUÁRIOS (apenas super)              -->
+    <!-- ============================================== -->
+    <div class="aba-conteudo" id="aba-usuarios">
+      <div class="section">
+        <div class="section-titulo">Criar novo usuário</div>
+        <div style="font-size:11px;color:var(--muted);margin-bottom:10px;line-height:1.5">
+          Cada usuário tem um perfil que define o que ele pode fazer no sistema.<br>
+          A senha é armazenada com <strong style="color:var(--text)">hash SHA-256</strong> — ninguém consegue lê-la depois de criada.
+        </div>
+
+        <label class="mp-label">USUÁRIO (login, sem espaços)</label>
+        <input id="v14-novo-usuario" class="inp" placeholder="ex: joao" maxlength="30" oninput="this.value=this.value.toLowerCase().replace(/[^a-z0-9_]/g,'')">
+
+        <label class="mp-label">NOME COMPLETO</label>
+        <input id="v14-novo-nome" class="inp" placeholder="ex: João da Silva">
+
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+          <div>
+            <label class="mp-label">PERFIL</label>
+            <select id="v14-novo-perfil" class="inp">
+              <option value="operador">Operador (validar voucher)</option>
+              <option value="gerente">Gerente (operação)</option>
+              <option value="super">Super Admin (controle total)</option>
+            </select>
+          </div>
+          <div>
+            <label class="mp-label">SENHA INICIAL</label>
+            <input id="v14-novo-senha" class="inp" type="text" placeholder="mínimo 4 caracteres">
+          </div>
+        </div>
+
+        <button class="btn-sm btn-disparar" style="margin-top:12px" onclick="v14CriarUsuario()">+ Criar usuário</button>
+      </div>
+
+      <div class="section">
+        <div class="section-titulo">Usuários cadastrados</div>
+        <div id="v14-usuarios-lista"><div class="vazio">Carregando...</div></div>
+      </div>
+    </div>
+
+    <!-- ============================================== -->
+    <!-- V14 — ABA AUDITORIA (apenas super)             -->
+    <!-- ============================================== -->
+    <div class="aba-conteudo" id="aba-auditoria">
+      <div class="section">
+        <div class="section-titulo">📜 Auditoria — log de ações administrativas</div>
+        <div style="font-size:11px;color:var(--muted);margin-bottom:10px;line-height:1.5">
+          Registro de quem fez o quê, quando. Últimos 200 eventos.<br>
+          Inclui: logins, validação de vouchers, ativação/pausa de campanhas, criação de usuários, observações registradas.
+        </div>
+        <div id="v14-auditoria-lista"><div class="vazio">Carregando...</div></div>
+      </div>
+    </div>
+
+  </div><!-- /adm-body -->
+
+  <!-- RODAPE -->
+  <div class="adm-footer">
+    <span>Barros Intel · ADM · Caruaru PE</span>
+    <span id="footer-ts"></span>
+  </div>
+
+</div><!-- /tela-adm -->
+
+<!-- ============================================== -->
+<!-- V14 — TELA DO OPERADOR (minimalista, full)     -->
+<!-- ============================================== -->
+<div id="tela-operador" style="display:none;flex-direction:column;min-height:100vh;background:#0A0608;color:#fff;padding:20px">
+  <!-- Header simples -->
+  <div style="display:flex;justify-content:space-between;align-items:center;padding-bottom:16px;border-bottom:1px solid rgba(255,255,255,0.1);margin-bottom:20px">
+    <div style="display:flex;align-items:center;gap:12px">
+      <div style="font-size:32px">🍕</div>
+      <div>
+        <div style="font-size:18px;font-weight:900">Pizzaria Barros</div>
+        <div style="font-size:11px;color:rgba(255,255,255,0.5);text-transform:uppercase;letter-spacing:1px">Validação de vouchers</div>
+      </div>
+    </div>
+    <div style="display:flex;align-items:center;gap:10px">
+      <span id="v14-op-user" style="font-size:13px;color:rgba(255,255,255,0.7)"></span>
+      <button onclick="sairAdm()" style="background:rgba(232,64,64,0.15);border:1px solid #E84040;color:#E84040;padding:8px 16px;border-radius:8px;font-weight:700;cursor:pointer">⎋ Sair</button>
+    </div>
+  </div>
+
+  <!-- Conteúdo principal -->
+  <div style="max-width:600px;width:100%;margin:0 auto;flex:1">
+    <!-- Promoção ativa -->
+    <div style="background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.1);border-radius:12px;padding:14px;margin-bottom:20px">
+      <div style="font-size:11px;color:rgba(255,255,255,0.5);text-transform:uppercase;letter-spacing:1.5px;margin-bottom:8px">🔥 Promoção ativa agora</div>
+      <div id="v14-op-promocao"><div style="opacity:0.6">Carregando...</div></div>
+    </div>
+
+    <!-- Busca -->
+    <div style="margin-bottom:20px">
+      <label style="font-size:13px;color:rgba(255,255,255,0.7);margin-bottom:8px;display:block">Buscar voucher por código, telefone ou nome:</label>
+      <input
+        id="v14-op-busca"
+        type="text"
+        oninput="v14OpBuscar()"
+        placeholder="Ex: BV-XXXX ou (81) 9 9999-9999"
+        style="width:100%;padding:18px 20px;font-size:18px;border-radius:14px;border:2px solid rgba(255,255,255,0.15);background:rgba(255,255,255,0.05);color:#fff;outline:none"
+        autocomplete="off"
+      >
+    </div>
+
+    <!-- Resultado -->
+    <div id="v14-op-resultado"></div>
+  </div>
+
+  <!-- Footer -->
+  <div style="text-align:center;padding-top:16px;font-size:10px;color:rgba(255,255,255,0.3);border-top:1px solid rgba(255,255,255,0.05);margin-top:20px">
+    Barros Intel · Operação de balcão
+  </div>
+</div>
+
+<script>
+  // Atualizar nome do operador no header da tela operador
+  setInterval(() => {
+    const el = document.getElementById("v14-op-user");
+    if (el && ESTADO?.sessao?.nome) {
+      el.textContent = `👤 ${ESTADO.sessao.nome}`;
+    }
+  }, 1000);
+</script>
+
+<script>
+  // Relógio no footer
+  setInterval(() => {
+    const el = document.getElementById("footer-ts");
+    if (el) el.textContent = new Date().toLocaleTimeString("pt-BR");
+  }, 1000);
+</script>
+</body>
+</html>
